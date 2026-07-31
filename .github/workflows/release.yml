@@ -52,7 +52,7 @@ jobs:
               print(f"ok {name} ({len(body)} bytes)")
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
