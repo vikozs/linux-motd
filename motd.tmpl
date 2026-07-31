@@ -1,0 +1,45 @@
+{{! linux-motd default template. Fields: run `linux-motd fields`. }}
+==============================================================================
+ {{ meta.environment | default:"UNCLASSIFIED" }}  |  {{ host.fqdn }}
+==============================================================================
+ IP        : {{ host.ip4 | default:"none" }}{{# if host.virt }}      Platform : {{ host.virt }}{{# endif }}
+ OS        : {{ os.pretty }}  ({{ os.kernel }})
+ Owner     : {{ meta.owner_team | default:"unassigned" }}
+ Support   : {{ meta.support_contact | default:"see internal wiki" }}
+
+ Uptime    : {{ sys.uptime }}
+ Load      : {{ sys.load1 }} / {{ sys.load5 }} / {{ sys.load15 }}   ({{ sys.cores }} cores, {{ sys.load_per_core | warn }} per core)
+ Memory    : {{ sys.mem_used }} / {{ sys.mem_total }}  ({{ sys.mem_pct | warn }}%)
+{{# if sys.swap_total }}
+ Swap      : {{ sys.swap_used }} / {{ sys.swap_total }}  ({{ sys.swap_pct }}%)
+{{# endif }}
+ Disk /    : {{ disk.root_used }} / {{ disk.root_total }}  ({{ disk.root_pct | warn }}%)
+{{# each disk.mounts as m }}
+ Disk {{ m.path | pad:6 }}: {{ m.used }} / {{ m.total }}  ({{ m.pct | warn }}%)
+{{# endeach }}
+ Sessions  : {{ sys.users }}
+{{# if pkg.updates }}
+
+ Updates   : {{ pkg.updates }} pending, {{ pkg.security_updates | warn }} security
+{{# endif }}
+{{# if pkg.reboot_required }}
+ !! REBOOT REQUIRED
+{{# endif }}
+{{# if svc.failed_units }}
+ !! {{ svc.failed_units }} failed unit(s): {{ svc.failed_list }}
+{{# endif }}
+{{# if meta.change_freeze }}
+ !! CHANGE FREEZE IN EFFECT. No unapproved changes.
+{{# endif }}
+{{# if audit.last_run }}
+ Last audit: {{ audit.last_run }}  ({{ audit.pass }} pass, {{ audit.fail }} fail)
+{{# endif }}
+{{# if meta.cache_stale }}
+ (package and service data last refreshed {{ meta.cache_age }} ago)
+{{# endif }}
+
+ {{ meta.classification | default:"Internal" }}. Authorised use only. Activity is logged.
+{{# if meta.ticket_url }}
+ Raise changes at {{ meta.ticket_url }}
+{{# endif }}
+==============================================================================

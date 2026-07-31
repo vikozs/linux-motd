@@ -1,0 +1,82 @@
+# linux-motd example configuration.
+# Operator-side settings only. This file never contains passwords.
+
+version: 1
+
+ssh:
+  concurrency: 10
+  timeout: 30
+  connect_retries: 2
+  known_hosts: strict          # strict | accept-new | ignore
+  keepalive: 15
+
+sudo:
+  method: sudo                 # sudo | doas | none
+  staged_dir: /tmp             # staged scripts, mode 0600, removed in a finally
+
+safety:
+  backup_dir: /var/backups/linux-motd
+  keep_backups: 5
+  require_free_kb: 10240
+  verify_after_write: true
+  rollback_on_partial: true
+  refuse_if_foreign_managed: true    # cloud-init, puppet, salt markers
+  disable_distro_motd_scripts: true  # chmod -x, mode recorded, restored on remove
+  restore_distro_modes_on_remove: true
+  warn_on_mode_drift: true           # an apt upgrade can reset the executable bit
+
+install:
+  hook: auto                   # auto | pam | profile | both
+  refresh_interval: 30m
+  refresh_splay: 5m
+  stale_after: 2h
+  scheduler: auto              # auto | systemd | cron
+
+render:
+  color: auto                  # auto requires: tty, TERM set and not dumb, NO_COLOR unset
+  markers: true                # text markers as well as colour, so breaches survive
+  width: 80
+  max_render_ms: 100
+
+# The pre-auth banner is off by default. It stays off until linux-harden v1.2
+# stops writing /etc/issue content, otherwise two tools fight over one file.
+issue:
+  enabled: false
+  template: ./issue.tmpl
+  paths: ["/etc/issue", "/etc/issue.net"]
+  adopt_unmanaged: false
+  required_phrases: []         # render fails if any is missing from the output
+  escape_backslashes: true     # getty expands \m and \r; sshd does not
+  manage_mode: false           # linux-harden owns mode and ownership
+  manage_sshd_banner: false    # linux-harden owns the Banner directive
+
+fields:
+  hostname_fqdn: true
+  primary_ip: true
+  all_ips: false
+  os_pretty: true
+  kernel: true
+  arch: false
+  virt: true
+  uptime: true
+  loadavg: true
+  memory: true
+  swap: auto
+  root_disk: true
+  extra_mounts: []
+  logged_in_users: true
+  pending_updates: true
+  security_updates: true
+  reboot_required: true
+  failed_units: true
+  audit_summary: true
+  harden_summary: true
+  cache_age: true
+
+thresholds:
+  disk_pct: 85
+  mem_pct: 90
+  load_per_core: 1.5
+  updates_warn: 1
+  security_updates_warn: 1
+  cache_stale_hours: 2

@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "linux-motd"
+version = "1.0.0"
+description = "Linux Fleet MOTD Editor. Push a consistent login banner to every host over SSH."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "vK", email = "vid@kosir.info" }]
+keywords = ["ssh", "motd", "fleet", "sysadmin", "linux", "banner", "rhel", "debian"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = [
+    "linux-fleet-common>=1.0,<2.0",
+    "paramiko>=2.11",
+    "PyYAML>=5.4",
+]
+
+[project.optional-dependencies]
+xlsx = ["openpyxl>=3.0"]
+dev = ["pytest>=7.0", "ruff>=0.4", "openpyxl>=3.0"]
+
+[project.scripts]
+linux-motd = "linux_motd.cli:entrypoint"
+
+[project.urls]
+Homepage = "https://lfme.kosir.info"
+Source = "https://github.com/vikozs/linux-motd"
+Issues = "https://github.com/vikozs/linux-motd/issues"
+
+[tool.setuptools.packages.find]
+include = ["linux_motd*"]
+
+[tool.setuptools.package-data]
+"linux_motd.assets" = ["*.sh", "*.service", "*.timer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]

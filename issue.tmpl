@@ -1,0 +1,11 @@
+{{! Pre-auth banner. Displayed BEFORE authentication, to anyone who can reach }}
+{{! the port. Only meta.* fields load here; every host, system and package     }}
+{{! field is rejected at load time. Do not try to add the hostname.            }}
+{{ meta.classification | default:"PRIVATE" | upper }} SYSTEM
+
+Authorised use only. This system is monitored and all activity is logged.
+Disconnect immediately if you are not an authorised user.
+
+{{# if meta.ticket_url }}
+Access requests: {{ meta.ticket_url }}
+{{# endif }}

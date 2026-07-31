@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Test
+        run: pytest -v
+
+  shellcheck:
+    # The on-target scripts run at every login on every host. A shell bug here
+    # has a fleet-wide blast radius, so they are linted separately.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Check assets
+        run: |
+          for f in linux_motd/assets/*.sh; do
+            echo "== $f"
+            # Placeholders are substituted at push time; give shellcheck valid
+            # syntax to look at rather than @TOKEN@ literals.
+            sed -e "s/@[A-Z_]*@/placeholder/g" "$f" > /tmp/$(basename "$f")
+            shellcheck -s sh -S warning /tmp/$(basename "$f") || exit 1
+          done
+
+  dash:
+    # POSIX compliance: the renderer must run under dash, not just bash.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          sudo apt-get update && sudo apt-get install -y dash
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run the shell suite under dash
+        run: pytest tests/test_render_shell.py -v
+        env:
+          LINUX_MOTD_TEST_SHELL: /bin/dash
+
+  integration:
+    # Install into a container, then prove the login-path guards hold.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - rockylinux:9
+          - rockylinux:8
+          - debian:12
+          - ubuntu:22.04
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          if command -v dnf >/dev/null; then
+            dnf install -y python3 python3-pip openssh-clients procps-ng >/dev/null
+          else
+            apt-get update >/dev/null
+            apt-get install -y python3 python3-pip openssh-client procps >/dev/null
+          fi
+
+      - name: Install package
+        run: python3 -m pip install --break-system-packages -e ".[dev]" || python3 -m pip install -e ".[dev]"
+
+      - name: Compile the template and run the renderer
+        run: |
+          python3 - <<'PY'
+          from linux_motd.template import parse, compile_shell
+          from linux_motd.planner import load_asset
+          src = open("motd.tmpl").read()
+          prelude = load_asset("render_prelude.sh")
+          repl = {
+              "VERSION": "ci", "BUILD_STAMP": "ci", "TEMPLATE_ORIGIN": "motd.tmpl",
+              "CACHE_DIR": "/var/cache/linux-motd", "CACHE_VERSION": "1",
+              "STALE_AFTER": "7200", "COLOR": "never", "MARKERS": "1",
+              "WIDTH": "80", "EXTRA_MOUNTS": "", "MAX_RENDER_MS": "0",
+              "THRESHOLDS": "LM_TH_disk_pct='85'\nLM_TH_mem_pct='90'\nLM_TH_load_per_core='1.5'\nLM_TH_updates_warn='1'\nLM_TH_security_updates_warn='1'",
+              "META": "LM_META_ENVIRONMENT='CI'\nLM_META_OWNER_TEAM='CI'\nLM_META_SUPPORT_CONTACT='ci@example.com'\nLM_META_CLASSIFICATION='TEST'\nLM_META_TICKET_URL=''\nLM_META_CHANGE_FREEZE=''",
+          }
+          for k, v in repl.items():
+              prelude = prelude.replace(f"@{k}@", v)
+          open("/tmp/render.sh", "w").write(prelude + "\n" + compile_shell(parse(src, "motd.tmpl")))
+          PY
+          chmod +x /tmp/render.sh
+          echo "-- with LINUX_MOTD_STATIC=1 (no tty in CI) --"
+          LINUX_MOTD_STATIC=1 sh /tmp/render.sh
+          test -n "$(LINUX_MOTD_STATIC=1 sh /tmp/render.sh)" || exit 1
+
+      - name: Renderer must be silent without a tty
+        run: |
+          out=$(sh /tmp/render.sh)
+          if [ -n "$out" ]; then
+            echo "FAIL: renderer produced output with no tty"; exit 1
+          fi
+
+      - name: Static output must contain no escape sequences
+        run: |
+          if LINUX_MOTD_STATIC=1 sh /tmp/render.sh | grep -q "$(printf '\033')"; then
+            echo "FAIL: escape sequence in static output"; exit 1
+          fi
+
+      - name: Render speed
+        run: |
+          start=$(date +%s%N)
+          LINUX_MOTD_STATIC=1 sh /tmp/render.sh >/dev/null
+          end=$(date +%s%N)
+          ms=$(( (end - start) / 1000000 ))
+          echo "render took ${ms}ms"
+          if [ "$ms" -gt 500 ]; then
+            echo "FAIL: renderer too slow for the login path"; exit 1
+          fi

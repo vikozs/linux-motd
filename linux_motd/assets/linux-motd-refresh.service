@@ -1,0 +1,17 @@
+[Unit]
+Description=linux-motd slow-path fact refresh
+Documentation=https://lfme.kosir.info
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@REFRESH_PATH@
+Nice=10
+IOSchedulingClass=idle
+# The refresh queries the package manager; it must never hold a login up, and it
+# must never become the reason a host runs out of memory.
+TimeoutStartSec=300
+MemoryMax=256M
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes

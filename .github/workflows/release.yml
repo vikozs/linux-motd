@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build tooling
+        run: |
+          python -m pip install --upgrade pip
+          pip install build ".[dev]"
+
+      - name: Test before shipping
+        run: pytest -q
+
+      - name: Embed the build stamp
+        run: python scripts/stamp.py
+
+      - name: Build
+        run: python -m build
+
+      - name: Verify the artifact by installing it into a fresh venv
+        # A release is verified by extracting and running it, not by reviewing a
+        # diff. This is the step that catches a missing package-data entry.
+        run: |
+          python -m venv /tmp/fresh
+          /tmp/fresh/bin/pip install --quiet dist/*.whl
+          /tmp/fresh/bin/linux-motd --version
+          /tmp/fresh/bin/linux-motd fields | head -5
+          /tmp/fresh/bin/python - <<'PY'
+          from linux_motd.planner import load_asset
+          for name in ("render_prelude.sh", "refresh.sh", "profile_hook.sh",
+                       "update_motd_hook.sh", "linux-motd-refresh.service",
+                       "linux-motd-refresh.timer"):
+              body = load_asset(name)
+              assert body.strip(), name
+              print(f"ok {name} ({len(body)} bytes)")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

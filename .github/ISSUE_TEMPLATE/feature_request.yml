@@ -1,0 +1,41 @@
+name: Feature request
+description: Suggest a field, a hook mode, or a behaviour change
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve
+      description: The situation, not the proposed solution.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you have in mind
+    validations:
+      required: true
+
+  - type: dropdown
+    id: cost
+    attributes:
+      label: If this is a new banner field, how expensive is it to produce?
+      description: >
+        Anything that shells out to a package manager or touches the network
+        belongs on the slow path, not the login path.
+      options:
+        - "Fast: reads /proc or a file"
+        - "Slow: package manager, systemd, or network"
+        - "Metadata: comes from the inventory"
+        - "Not a field"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: disclosure
+    attributes:
+      label: Disclosure
+      options:
+        - label: "This field would be safe to show to anyone who can authenticate"
+        - label: "I am asking for it in the pre-auth banner (/etc/issue) as well"

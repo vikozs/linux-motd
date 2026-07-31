@@ -1,0 +1,14 @@
+[Unit]
+Description=linux-motd slow-path fact refresh timer
+Documentation=https://lfme.kosir.info
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=@INTERVAL@
+# Randomised delay so a fleet of 200 hosts does not hit the mirror simultaneously.
+RandomizedDelaySec=@SPLAY@
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

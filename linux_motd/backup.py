@@ -1,0 +1,254 @@
+"""Backups, manifests and rollback.
+
+Two rules here were paid for in linux-harden and are not negotiable.
+
+1. Backups are written and committed to disk BEFORE any change begins, and are
+   never deleted on the failure path. linux-harden discarded backups when apply
+   output was truncated, which left hosts changed and unrecoverable.
+
+2. The manifest records `existed: false` for every path that did not exist. On
+   rollback those files are DELETED, not merely reverted. Almost every path this
+   tool installs is new; a rollback that only restores what was already there
+   leaves the banner in place and reports success.
+"""
+
+from __future__ import annotations
+
+import json
+import posixpath
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+from .errors import HostError
+from .ssh_exec import Connection, _shell_quote
+from .version import __version__, build_stamp
+
+MANIFEST_NAME = "manifest.json"
+
+
+@dataclass
+class BackedUpFile:
+    path: str
+    existed: bool
+    sha256: Optional[str] = None
+    mode: Optional[str] = None
+    owner: Optional[str] = None
+    selinux_context: Optional[str] = None
+    backup: Optional[str] = None  # relative path inside the generation dir
+    executable: Optional[bool] = None
+
+
+@dataclass
+class Manifest:
+    tool_version: str
+    build_stamp: str
+    host: str
+    taken_at: str
+    generation: str
+    selinux: str
+    files: List[BackedUpFile] = field(default_factory=list)
+    distro_script_modes: Dict[str, str] = field(default_factory=dict)
+    created_timer: bool = False
+    scheduler: str = ""
+
+    def to_json(self) -> str:
+        payload = asdict(self)
+        return json.dumps(payload, indent=2, sort_keys=True)
+
+    @staticmethod
+    def from_json(raw: str) -> "Manifest":
+        data = json.loads(raw)
+        files = [BackedUpFile(**f) for f in data.pop("files", [])]
+        return Manifest(files=files, **data)
+
+
+def generation_id() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+
+
+def take_backup(
+    conn: Connection,
+    paths: List[str],
+    *,
+    backup_dir: str,
+    selinux: str,
+    require_free_kb: int = 10240,
+    distro_script_modes: Optional[Dict[str, str]] = None,
+    scheduler: str = "",
+) -> Manifest:
+    """Copy every listed path into a fresh generation directory and write the manifest.
+
+    Paths that do not exist are recorded with existed=false so rollback knows to
+    delete them.
+    """
+    generation = generation_id()
+    gen_dir = posixpath.join(backup_dir, generation)
+
+    free = _free_kb(conn, backup_dir)
+    if free is not None and free < require_free_kb:
+        raise HostError(
+            conn.host,
+            f"insufficient space for backups in {backup_dir}: "
+            f"{free} KB free, {require_free_kb} KB required",
+        )
+
+    manifest = Manifest(
+        tool_version=__version__,
+        build_stamp=build_stamp(),
+        host=conn.host,
+        taken_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        generation=generation,
+        selinux=selinux,
+        distro_script_modes=dict(distro_script_modes or {}),
+        scheduler=scheduler,
+    )
+
+    conn.sudo(f"mkdir -p {_shell_quote(gen_dir)} && chmod 0700 {_shell_quote(gen_dir)}") \
+        .require("create backup directory", conn.host)
+
+    for path in paths:
+        info = conn.stat_file(path)
+        if info is None:
+            manifest.files.append(BackedUpFile(path=path, existed=False))
+            continue
+
+        relative = path.lstrip("/")
+        destination = posixpath.join(gen_dir, relative)
+        conn.sudo(
+            f"mkdir -p {_shell_quote(posixpath.dirname(destination))} && "
+            f"cp -a {_shell_quote(path)} {_shell_quote(destination)}"
+        ).require(f"back up {path}", conn.host)
+
+        manifest.files.append(
+            BackedUpFile(
+                path=path,
+                existed=True,
+                sha256=info.get("sha256") or None,
+                mode=info.get("mode") or None,
+                owner=info.get("owner") or None,
+                selinux_context=info.get("selinux") or None,
+                backup=relative,
+                executable=info.get("executable") == "1",
+            )
+        )
+
+    conn.write_file(
+        posixpath.join(gen_dir, MANIFEST_NAME),
+        manifest.to_json(),
+        mode=0o600,
+        selinux=False,
+    )
+    return manifest
+
+
+def list_generations(conn: Connection, backup_dir: str) -> List[str]:
+    result = conn.sudo(
+        f"ls -1 {_shell_quote(backup_dir)} 2>/dev/null | sort"
+    )
+    if not result.ok:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def read_manifest(conn: Connection, backup_dir: str, generation: str) -> Manifest:
+    path = posixpath.join(backup_dir, generation, MANIFEST_NAME)
+    raw = conn.read_file(path)
+    if not raw:
+        raise HostError(conn.host, f"no manifest in backup generation {generation}")
+    try:
+        return Manifest.from_json(raw)
+    except (ValueError, TypeError) as exc:
+        raise HostError(conn.host, f"corrupt manifest in {generation}: {exc}") from exc
+
+
+def latest_generation(conn: Connection, backup_dir: str) -> Optional[str]:
+    generations = [g for g in list_generations(conn, backup_dir) if g[0].isdigit()]
+    return generations[-1] if generations else None
+
+
+def restore(conn: Connection, backup_dir: str, manifest: Manifest) -> List[str]:
+    """Restore a generation. Returns a list of actions taken, for the report.
+
+    Files recorded as existed=false are removed. This is the sysctl rollback bug
+    from linux-harden: restoring only what was there leaves new files behind and
+    the change survives the rollback.
+    """
+    gen_dir = posixpath.join(backup_dir, manifest.generation)
+    actions: List[str] = []
+
+    for entry in manifest.files:
+        quoted = _shell_quote(entry.path)
+        if not entry.existed:
+            conn.sudo(f"rm -f {quoted}").require(f"remove {entry.path}", conn.host)
+            actions.append(f"removed {entry.path}")
+            continue
+
+        source = posixpath.join(gen_dir, entry.backup or entry.path.lstrip("/"))
+        conn.sudo(
+            f"mkdir -p {_shell_quote(posixpath.dirname(entry.path))} && "
+            f"cp -a {_shell_quote(source)} {quoted}"
+        ).require(f"restore {entry.path}", conn.host)
+
+        if entry.mode:
+            conn.sudo(f"chmod {entry.mode} {quoted}")
+        if entry.owner:
+            conn.sudo(f"chown {entry.owner} {quoted}")
+        if manifest.selinux != "disabled":
+            conn.sudo(f"command -v restorecon >/dev/null 2>&1 && restorecon -F {quoted} || true")
+        actions.append(f"restored {entry.path}")
+
+    # Executable bits on distro-shipped update-motd.d scripts we disabled.
+    for path, mode in manifest.distro_script_modes.items():
+        if not mode:
+            continue
+        conn.sudo(f"chmod {mode} {_shell_quote(path)} 2>/dev/null || true")
+        actions.append(f"restored mode {mode} on {path}")
+
+    return actions
+
+
+def verify_restore(conn: Connection, manifest: Manifest) -> List[str]:
+    """Confirm the rollback actually landed. Returns a list of problems."""
+    problems: List[str] = []
+    for entry in manifest.files:
+        info = conn.stat_file(entry.path)
+        if not entry.existed:
+            if info is not None:
+                problems.append(f"{entry.path} still present after rollback")
+            continue
+        if info is None:
+            problems.append(f"{entry.path} missing after rollback")
+            continue
+        if entry.sha256 and info.get("sha256") and info["sha256"] != entry.sha256:
+            problems.append(f"{entry.path} content differs from the backup")
+    return problems
+
+
+def prune(conn: Connection, backup_dir: str, keep: int) -> List[str]:
+    """Drop old generations, oldest first. Never goes below one.
+
+    Only ever called after a successful run. A failed run leaves every backup
+    in place.
+    """
+    if keep < 1:
+        keep = 1
+    generations = [g for g in list_generations(conn, backup_dir) if g[0].isdigit()]
+    if len(generations) <= keep:
+        return []
+    doomed = generations[: len(generations) - keep]
+    for generation in doomed:
+        conn.sudo(f"rm -rf {_shell_quote(posixpath.join(backup_dir, generation))}")
+    return doomed
+
+
+def _free_kb(conn: Connection, path: str) -> Optional[int]:
+    probe = posixpath.dirname(path.rstrip("/")) or "/"
+    result = conn.sudo(
+        f"df -P {_shell_quote(probe)} 2>/dev/null | awk 'NR==2{{print $4}}'"
+    )
+    value = result.stdout.strip()
+    try:
+        return int(value)
+    except ValueError:
+        return None

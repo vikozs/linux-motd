@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.tox/
+
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# ---------------------------------------------------------------------------
+# Fleet data. These contain hostnames, usernames and internal URLs.
+#
+# .gitignore is NOT retroactive. If one of these has already been committed,
+# adding it here does nothing: run `git rm --cached <file>` as well, and treat
+# the contents as disclosed.
+# ---------------------------------------------------------------------------
+inventory.yaml
+inventory*.yml
+inventory-*.yaml
+hosts.txt
+config.local.yaml
+*.local.yaml
+
+# Run artifacts
+*.xlsx
+run.json
+report.json
+motd-report-*

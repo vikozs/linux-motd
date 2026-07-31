@@ -1,0 +1,58 @@
+name: Bug report
+description: Something did not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not paste inventory files, hostnames, or anything from a real
+        banner without redacting it first. Those contain internal names.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version and build stamp
+      description: The first line of any linux-motd run, or `linux-motd --version`.
+      placeholder: "linux-motd 1.0.0 build 2026-07-30T00:00:00Z+g1a2b3c4"
+    validations:
+      required: true
+
+  - type: input
+    id: target
+    attributes:
+      label: Target OS
+      placeholder: "Rocky Linux 9.4, or Ubuntu 22.04"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: hook
+    attributes:
+      label: Hook mode
+      options: [auto, pam, profile, both, "not sure"]
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Include the command you ran, with credentials removed.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before filing
+      options:
+        - label: "I ran `linux-motd verify` and included what it reported"
+        - label: "SELinux state is included if the host has it enabled"
+        - label: "If file transfers broke, I noted whether it was scp, sftp or rsync"
