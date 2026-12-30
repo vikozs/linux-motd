@@ -107,11 +107,10 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install --upgrade pip
           /tmp/venv/bin/pip install "$FLEET_COMMON" -e ".[dev]"
-          echo /tmp/venv/bin >> "$GITHUB_PATH"
 
       - name: Compile the template and run the renderer
         run: |
-          python3 - <<'PY'
+          /tmp/venv/bin/python3 - <<'PY'
           from linux_motd.template import parse, compile_shell
           from linux_motd.planner import load_asset
           src = open("motd.tmpl").read()
