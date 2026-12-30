@@ -106,6 +106,9 @@ jobs:
             py=python3; grep -q '^VERSION_ID="8' /etc/os-release && py=python39
             dnf install -y $py $py-pip openssh-clients openssh-server rsync \
               procps-ng >/dev/null
+            # The image locks root, and sshd without PAM refuses a locked account.
+            # "*" matches no password, but the account counts as open for keys.
+            usermod -p '*' root
           else
             apt-get update >/dev/null
             apt-get install -y python3 python3-venv openssh-client openssh-server \
