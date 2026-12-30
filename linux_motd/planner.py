@@ -17,7 +17,7 @@ from linux_fleet_common import ResolvedHost
 
 from . import fields as field_registry
 from . import issue as issue_mod
-from .config import Config
+from .config import TOGGLED_FIELDS, Config, check_fields
 from .detect import HostFacts, is_foreign_managed
 from .errors import TemplateError
 from .ssh_exec import Connection
@@ -113,7 +113,7 @@ def load_asset(name: str) -> str:
     import os  # pragma: no cover
 
     here = os.path.join(os.path.dirname(__file__), "assets", name)
-    with open(here, "r", encoding="utf-8") as handle:  # pragma: no cover
+    with open(here, encoding="utf-8") as handle:  # pragma: no cover
         return handle.read()
 
 
@@ -154,6 +154,9 @@ def build_render_script(
     extra_mounts = field_cfg.get("extra_mounts", cfg.fields.get("extra_mounts") or [])
     thresholds = dict(cfg.thresholds)
     thresholds.update(field_cfg.get("thresholds") or {})
+    blanked = "\n".join(
+        f"{field_registry.shell_var(name)}=''" for name in disabled_fields(host, cfg)
+    )
 
     threshold_lines = "\n".join(
         f"LM_TH_{key}='{value}'" for key, value in sorted(thresholds.items())
@@ -182,7 +185,21 @@ def build_render_script(
             "META": meta_lines,
         },
     )
-    return prelude + "\n" + compile_shell(template)
+    return prelude + "\n" + blanked + "\n" + compile_shell(template)
+
+
+def disabled_fields(host: ResolvedHost, cfg: Config) -> List[str]:
+    """Template fields switched off by `fields`, with the host's own settings on top."""
+    toggles = dict(cfg.fields)
+    own = dict((host.tool("motd") or {}).get("fields") or {})
+    own.pop("thresholds", None)
+    toggles.update(check_fields(own, f"inventory, {host.name}"))
+    return [
+        name
+        for toggle, names in TOGGLED_FIELDS.items()
+        if toggles.get(toggle, True) is False
+        for name in names
+    ]
 
 
 def _sq(value: str) -> str:
@@ -194,7 +211,7 @@ def resolve_hook(cfg: Config, host: ResolvedHost, facts: HostFacts) -> str:
     requested = motd_cfg.get("hook", cfg.install.hook)
     if requested != "auto":
         return requested
-    return facts.recommended_hook(live_fields=True)
+    return facts.recommended_hook()
 
 
 def _static_target(cfg: Config, facts: HostFacts, hook: str) -> Optional[str]:
@@ -280,7 +297,10 @@ def build_plan(
                 "",
                 mode=0o644,
                 note="written by the refresh timer; pam reads it as static text",
+                generated=_refresh_writes(conn, cfg, static_target),
             )
+
+    _drop_other_hooks(plan, conn, cfg)
 
     # -- slow path ---------------------------------------------------------
     refresh_body = _substitute(
@@ -411,6 +431,34 @@ def _plan_issue(
             )
 
 
+def _refresh_writes(conn: Connection, cfg: Config, target: str) -> bool:
+    """True when the refresh script already on the host owns this file."""
+    script = conn.read_file(cfg.install.refresh_path) or ""
+    return f"STATIC_TARGET='{target}'" in script.splitlines()
+
+
+def _drop_other_hooks(plan: Plan, conn: Connection, cfg: Config) -> None:
+    """Remove our banner files of another hook mode, or the banner shows twice."""
+    planned = set(plan.touched_paths)
+    for path in (
+        posixpath.join("/etc/profile.d", cfg.install.profile_name),
+        posixpath.join("/etc/motd.d", cfg.install.motd_d_name),
+        posixpath.join("/etc/update-motd.d", cfg.install.update_motd_name),
+    ):
+        if path in planned:
+            continue
+        existing = conn.read_file(path)
+        if existing is not None:
+            plan.files.append(
+                PlannedFile(
+                    path=path,
+                    action=ACTION_REMOVE,
+                    current_content=existing,
+                    note=f"left over from another hook mode, not used by {plan.hook!r}",
+                )
+            )
+
+
 def _add(
     plan: Plan,
     conn: Connection,
@@ -421,7 +469,9 @@ def _add(
     owner: str = "root:root",
     note: str = "",
     existing: Optional[str] = None,
+    generated: bool = False,
 ) -> None:
+    """generated: the host rewrites this file itself, so its content is not drift."""
     if existing is None:
         existing = conn.read_file(path)
     current_sha = (
@@ -433,7 +483,7 @@ def _add(
 
     if existing is None:
         action = ACTION_CREATE
-    elif current_sha == new_sha:
+    elif generated or current_sha == new_sha:
         action = ACTION_UNCHANGED
     else:
         action = ACTION_MODIFY

@@ -177,8 +177,19 @@ _lm_over_budget() {
 
 LM_HOST_SHORT=$(hostname 2>/dev/null | cut -d. -f1)
 [ -n "$LM_HOST_SHORT" ] || LM_HOST_SHORT=$(cut -d. -f1 /etc/hostname 2>/dev/null)
-LM_HOST_FQDN=$(hostname -f 2>/dev/null) || LM_HOST_FQDN=""
-[ -n "$LM_HOST_FQDN" ] || LM_HOST_FQDN=$(cat /etc/hostname 2>/dev/null)
+# Not `hostname -f`: it asks the resolver, and with DNS down every login would
+# wait for it. The refresh timer does that; its answer comes from the cache below.
+LM_HOST_FQDN=$(cat /etc/hostname 2>/dev/null)
+case "$LM_HOST_FQDN" in
+    "$LM_HOST_SHORT".*) ;;
+    *)
+        _fq=$(awk -v h="$LM_HOST_SHORT." '$1 !~ /^#/ {
+            for (i = 2; i <= NF && $i !~ /^#/; i++)
+                if (index($i, h) == 1) { print $i; exit }
+        }' /etc/hosts 2>/dev/null)
+        [ -n "$_fq" ] && LM_HOST_FQDN=$_fq
+        ;;
+esac
 [ -n "$LM_HOST_FQDN" ] || LM_HOST_FQDN="$LM_HOST_SHORT"
 
 # `ip -o addr` rather than `hostname -I`, whose ordering is not stable.
@@ -331,6 +342,9 @@ if [ -r "$LM_CACHE_FILE" ]; then
         while IFS='=' read -r _k _v; do
             case "$_k" in
                 LM_CACHE_WRITTEN) _cache_written=$_v ;;
+                LM_HOST_FQDN)
+                    # Ignored after a rename, until the next refresh.
+                    case "$_v" in "$LM_HOST_SHORT".*) LM_HOST_FQDN=$_v ;; esac ;;
                 LM_PKG_UPDATES) LM_PKG_UPDATES=$_v ;;
                 LM_PKG_SECURITY) LM_PKG_SECURITY_UPDATES=$_v ;;
                 LM_PKG_REBOOT) LM_PKG_REBOOT_REQUIRED=$_v ;;

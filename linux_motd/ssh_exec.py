@@ -33,6 +33,11 @@ except ImportError as exc:  # pragma: no cover - packaging guard
     ) from exc
 
 
+# What paramiko raises when a session dies under it. EOFError is not an OSError,
+# and neither is SSHException, so each has to be named.
+TRANSPORT_ERRORS = (paramiko.SSHException, EOFError, OSError)
+
+
 @dataclass
 class Result:
     rc: int
@@ -43,7 +48,7 @@ class Result:
     def ok(self) -> bool:
         return self.rc == 0
 
-    def require(self, what: str, host: str) -> "Result":
+    def require(self, what: str, host: str) -> Result:
         if not self.ok:
             detail = (self.stderr or self.stdout).strip().splitlines()
             tail = detail[-1] if detail else f"exit {self.rc}"
@@ -83,7 +88,7 @@ class Connection:
         self.known_hosts = known_hosts
         self.staged_dir = staged_dir
 
-        self._client: Optional["paramiko.SSHClient"] = None
+        self._client: Optional[paramiko.SSHClient] = None
         self._sftp = None
         self._lock = threading.Lock()
         self._sudo_checked = False
@@ -121,8 +126,8 @@ class Connection:
             raise HostError(self.host, f"authentication failed: {exc}") from exc
         except paramiko.SSHException as exc:
             raise HostError(self.host, f"ssh error: {exc}") from exc
-        except OSError as exc:
-            raise HostError(self.host, f"unreachable: {exc}") from exc
+        except (EOFError, OSError) as exc:
+            raise HostError(self.host, f"unreachable: {_reason(exc)}") from exc
 
         transport = client.get_transport()
         if transport is not None and self.keepalive:
@@ -143,7 +148,7 @@ class Connection:
                 pass
             self._client = None
 
-    def __enter__(self) -> "Connection":
+    def __enter__(self) -> Connection:
         self.connect()
         return self
 
@@ -157,7 +162,10 @@ class Connection:
         if self._sftp is None:
             if self._client is None:
                 raise HostError(self.host, "not connected")
-            self._sftp = self._client.open_sftp()
+            try:
+                self._sftp = self._client.open_sftp()
+            except TRANSPORT_ERRORS as exc:
+                raise HostError(self.host, f"cannot open sftp: {_reason(exc)}") from exc
         return self._sftp
 
     def run(self, command: str, *, stdin_data: str = "", timeout: Optional[int] = None) -> Result:
@@ -178,8 +186,8 @@ class Connection:
             rc = stdout.channel.recv_exit_status()
         except paramiko.SSHException as exc:
             raise HostError(self.host, f"command failed: {exc}") from exc
-        except OSError as exc:
-            raise HostError(self.host, f"connection lost: {exc}") from exc
+        except (EOFError, OSError) as exc:
+            raise HostError(self.host, f"connection lost: {_reason(exc)}") from exc
         return Result(rc=rc, stdout=out, stderr=err)
 
     # -- privileged execution ---------------------------------------------
@@ -192,7 +200,9 @@ class Connection:
 
         probe = self.run("sudo -n -l 2>&1 || true")
         combined = probe.stdout + probe.stderr
-        if "requiretty" in combined or "sorry, you must have a tty" in combined.lower():
+        # Only the actual refusal counts. The listing also prints the Defaults
+        # line, where "!requiretty" means the opposite.
+        if "you must have a tty" in combined.lower():
             raise SudoError(
                 self.host,
                 "sudo requires a tty (requiretty in sudoers). Non-interactive "
@@ -249,43 +259,61 @@ class Connection:
             return result
         finally:
             if not keep:
-                try:
-                    self.sftp.remove(remote)
-                except OSError:
-                    # Best effort as the invoking user; fall back to escalation.
-                    self.sudo(f"rm -f {remote}")
+                self._discard(remote)
+
+    def _discard(self, remote: str) -> None:
+        """Remove a staged file. Never raises: it must not mask the real error."""
+        try:
+            self.sftp.remove(remote)
+        except (HostError, *TRANSPORT_ERRORS):
+            # Best effort as the invoking user; fall back to escalation.
+            try:
+                self.sudo(f"rm -f {remote}")
+            except HostError:
+                pass
 
     def _upload(self, remote_path: str, content: str, mode: int = 0o600) -> None:
         try:
             with self.sftp.open(remote_path, "w") as handle:
                 handle.write(content)
             self.sftp.chmod(remote_path, mode)
-        except OSError as exc:
+        except TRANSPORT_ERRORS as exc:
             raise HostError(
-                self.host, f"cannot stage file at {remote_path}: {exc}"
+                self.host, f"cannot stage file at {remote_path}: {_reason(exc)}"
             ) from exc
 
     # -- file helpers ------------------------------------------------------
 
     def read_file(self, path: str) -> Optional[str]:
-        """Read a file with escalation. None when it does not exist."""
-        result = self.sudo(f"cat {_shell_quote(path)} 2>/dev/null")
-        if not result.ok:
+        """Read a file with escalation. None only when it does not exist.
+
+        A failed read raises. Treating it as an absent file would make an
+        existing file look free to overwrite.
+        """
+        quoted = _shell_quote(path)
+        result = self.sudo(f"[ -e {quoted} ] || exit {_ABSENT}; cat {quoted}")
+        if result.rc == _ABSENT:
             return None
+        result.require(f"read {path}", self.host)
         return result.stdout
 
     def stat_file(self, path: str) -> Optional[dict]:
-        """Return mode, owner, size, sha256 and SELinux context, or None."""
+        """Return mode, owner, size, sha256 and SELinux context.
+
+        None only when the host said the path is absent. A failed command raises:
+        a backup that records an existing file as absent makes rollback delete it.
+        """
         script = _STAT_SCRIPT.replace("@PATH@", _shell_quote(path))
         result = self.sudo_script(script)
-        if not result.ok or not result.stdout.strip():
-            return None
+        result.require(f"stat {path}", self.host)
         info = {}
         for line in result.stdout.strip().splitlines():
             key, _, value = line.partition("=")
             info[key.strip()] = value.strip()
-        if info.get("exists") != "1":
+        if info.get("exists") == "0":
             return None
+        if info.get("exists") != "1":
+            raise HostError(self.host, f"stat {path}: no usable answer")
         return info
 
     def write_file(
@@ -321,6 +349,14 @@ class Connection:
             )
 
 
+# Exit code of our own "path is absent" answer; sudo, sh and cat do not use it.
+_ABSENT = 66
+
+
+def _reason(exc: BaseException) -> str:
+    return str(exc) or type(exc).__name__
+
+
 def _shell_quote(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
@@ -328,12 +364,15 @@ def _shell_quote(value: str) -> str:
 _STAT_SCRIPT = """
 set -u
 p=@PATH@
-if [ ! -e "$p" ]; then
+if [ ! -e "$p" ] && [ ! -L "$p" ]; then
   echo "exists=0"
   exit 0
 fi
 echo "exists=1"
-echo "mode=$(stat -c '%a' "$p" 2>/dev/null || echo '')"
+if [ -L "$p" ]; then echo "link=1"; else echo "link=0"; fi
+# stat -L: a symlink's own mode is always 777, and chmod would apply it to the
+# file the link points at.
+echo "mode=$(stat -L -c '%a' "$p" 2>/dev/null || echo '')"
 echo "owner=$(stat -c '%U:%G' "$p" 2>/dev/null || echo '')"
 echo "size=$(stat -c '%s' "$p" 2>/dev/null || echo '')"
 if [ -f "$p" ]; then

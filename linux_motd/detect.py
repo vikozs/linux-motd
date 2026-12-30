@@ -56,14 +56,16 @@ class HostFacts:
     shell_is_bash: bool = True
     warnings: List[str] = field(default_factory=list)
 
-    def recommended_hook(self, live_fields: bool = True) -> str:
-        """Pick a delivery mechanism from what this host actually supports."""
-        if self.update_motd_dir:
-            # Debian family: pam executes these, so dynamic works natively.
-            return "profile" if not self.update_motd_dir else "pam"
-        if self.pam_motd_dir:
-            # RHEL 8/9: drop-ins are static, so pam alone cannot show live data.
-            return "both" if live_fields else "pam"
+    def recommended_hook(self) -> str:
+        """Pick a delivery mechanism from what this host actually supports.
+
+        Exactly one, so that a login shows the banner once.
+        """
+        if self.update_motd_dir or self.pam_motd_dir:
+            # Debian family: pam executes the hook, so every field is live.
+            # RHEL 8/9: pam reads the file the refresh timer keeps current. It
+            # reaches every login type, which profile.d does not.
+            return "pam"
         # RHEL 7 and anything older: pam reads /etc/motd only.
         return "profile"
 
@@ -134,12 +136,13 @@ emit update_motd_dir "$update_dir"
 
 # -- distro-shipped update-motd.d scripts ------------------------------------
 if [ -d /etc/update-motd.d ]; then
+  # stat -L: chmod follows a symlink, so the mode that matters is the target's.
   for s in /etc/update-motd.d/*; do
     [ -e "$s" ] || continue
     case "$(basename "$s")" in
       99-linux-motd) continue ;;
     esac
-    emit distro_script "$(basename "$s"):$(stat -c '%a' "$s" 2>/dev/null || echo '')"
+    emit distro_script "$(basename "$s"):$(stat -L -c '%a' "$s" 2>/dev/null || echo '')"
   done
 fi
 

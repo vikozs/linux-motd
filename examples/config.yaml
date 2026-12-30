@@ -50,13 +50,14 @@ issue:
   manage_mode: false           # linux-harden owns mode and ownership
   manage_sshd_banner: false    # linux-harden owns the Banner directive
 
+# false blanks the field wherever the template uses it.
 fields:
   hostname_fqdn: true
   primary_ip: true
-  all_ips: false
+  all_ips: true
   os_pretty: true
   kernel: true
-  arch: false
+  arch: true
   virt: true
   uptime: true
   loadavg: true

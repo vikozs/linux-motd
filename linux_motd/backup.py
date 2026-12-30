@@ -37,6 +37,7 @@ class BackedUpFile:
     selinux_context: Optional[str] = None
     backup: Optional[str] = None  # relative path inside the generation dir
     executable: Optional[bool] = None
+    link: bool = False
 
 
 @dataclass
@@ -57,7 +58,7 @@ class Manifest:
         return json.dumps(payload, indent=2, sort_keys=True)
 
     @staticmethod
-    def from_json(raw: str) -> "Manifest":
+    def from_json(raw: str) -> Manifest:
         data = json.loads(raw)
         files = [BackedUpFile(**f) for f in data.pop("files", [])]
         return Manifest(files=files, **data)
@@ -130,6 +131,7 @@ def take_backup(
                 selinux_context=info.get("selinux") or None,
                 backup=relative,
                 executable=info.get("executable") == "1",
+                link=info.get("link") == "1",
             )
         )
 
@@ -187,13 +189,16 @@ def restore(conn: Connection, backup_dir: str, manifest: Manifest) -> List[str]:
         source = posixpath.join(gen_dir, entry.backup or entry.path.lstrip("/"))
         conn.sudo(
             f"mkdir -p {_shell_quote(posixpath.dirname(entry.path))} && "
-            f"cp -a {_shell_quote(source)} {quoted}"
+            # Without --remove-destination cp would write through a symlink.
+            f"cp -a --remove-destination {_shell_quote(source)} {quoted}"
         ).require(f"restore {entry.path}", conn.host)
 
         if entry.mode:
-            conn.sudo(f"chmod {entry.mode} {quoted}")
+            # Never through a symlink: the link itself has no mode to restore,
+            # and the target is not ours. Disabled scripts are handled below.
+            conn.sudo(f"[ -L {quoted} ] || chmod {entry.mode} {quoted}")
         if entry.owner:
-            conn.sudo(f"chown {entry.owner} {quoted}")
+            conn.sudo(f"chown -h {entry.owner} {quoted}")
         if manifest.selinux != "disabled":
             conn.sudo(f"command -v restorecon >/dev/null 2>&1 && restorecon -F {quoted} || true")
         actions.append(f"restored {entry.path}")
@@ -202,7 +207,12 @@ def restore(conn: Connection, backup_dir: str, manifest: Manifest) -> List[str]:
     for path, mode in manifest.distro_script_modes.items():
         if not mode:
             continue
-        conn.sudo(f"chmod {mode} {_shell_quote(path)} 2>/dev/null || true")
+        quoted = _shell_quote(path)
+        if mode == "777":
+            # Manifests from 1.0.0 hold the link's own mode here, not the
+            # script's. A world-writable script that root runs is never right.
+            mode = "755"
+        conn.sudo(f"chmod {mode} {quoted} 2>/dev/null || true")
         actions.append(f"restored mode {mode} on {path}")
 
     return actions
@@ -226,17 +236,19 @@ def verify_restore(conn: Connection, manifest: Manifest) -> List[str]:
 
 
 def prune(conn: Connection, backup_dir: str, keep: int) -> List[str]:
-    """Drop old generations, oldest first. Never goes below one.
+    """Drop old generations, oldest first.
+
+    The first generation is the state before linux-motd touched the host and is
+    what `remove` restores, so it always stays, together with the latest one.
 
     Only ever called after a successful run. A failed run leaves every backup
     in place.
     """
-    if keep < 1:
-        keep = 1
+    keep = max(keep, 2)
     generations = [g for g in list_generations(conn, backup_dir) if g[0].isdigit()]
     if len(generations) <= keep:
         return []
-    doomed = generations[: len(generations) - keep]
+    doomed = generations[1 : len(generations) - keep + 1]
     for generation in doomed:
         conn.sudo(f"rm -rf {_shell_quote(posixpath.join(backup_dir, generation))}")
     return doomed

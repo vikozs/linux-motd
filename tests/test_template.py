@@ -189,7 +189,7 @@ def test_loop_members_pass():
 )
 def test_issue_mode_rejects_reconnaissance_fields(field):
     with pytest.raises(TemplateError, match="not permitted in a pre-auth banner"):
-        validate(parse("{{ %s }}" % field), issue_mode=True)
+        validate(parse("{{ " + field + " }}"), issue_mode=True)
 
 
 def test_issue_mode_allows_policy_meta():

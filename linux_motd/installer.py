@@ -20,11 +20,15 @@ from .config import Config
 from .errors import HostError, PartialApplyError, VerificationError
 from .planner import (
     ACTION_CHMOD,
+    ACTION_MODIFY,
+    ACTION_REMOVE,
     ACTION_UNCHANGED,
     Plan,
     PlannedFile,
 )
 from .ssh_exec import Connection, _shell_quote
+
+TIMER_PATH = "/etc/systemd/system/linux-motd-refresh.timer"
 
 STATUS_CHANGED = "changed"
 STATUS_UNCHANGED = "unchanged"
@@ -56,6 +60,7 @@ class HostResult:
     duration_ms: int = 0
     warnings: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    aborted: bool = False
 
 
 def apply_plan(
@@ -77,7 +82,7 @@ def apply_plan(
     )
 
     if plan.blockers:
-        result.status = STATUS_SKIPPED
+        result.status = STATUS_FAILED
         result.error = "; ".join(plan.blockers)
         return result
 
@@ -118,6 +123,18 @@ def apply_plan(
                     FileResult(
                         path=planned.path,
                         action=ACTION_CHMOD,
+                        verified=True,
+                        note=planned.note,
+                    )
+                )
+                continue
+
+            if planned.action == ACTION_REMOVE:
+                _apply_remove(conn, planned)
+                result.files.append(
+                    FileResult(
+                        path=planned.path,
+                        action=ACTION_REMOVE,
                         verified=True,
                         note=planned.note,
                     )
@@ -180,6 +197,14 @@ def _apply_chmod(conn: Connection, planned: PlannedFile) -> None:
     ).require(f"chmod {planned.path}", conn.host)
 
 
+def _apply_remove(conn: Connection, planned: PlannedFile) -> None:
+    conn.sudo(f"rm -f {_shell_quote(planned.path)}").require(
+        f"remove {planned.path}", conn.host
+    )
+    if conn.stat_file(planned.path) is not None:
+        raise VerificationError(conn.host, f"{planned.path} is still present after rm")
+
+
 def _verify_file(conn: Connection, planned: PlannedFile, selinux_active: bool) -> bool:
     info = conn.stat_file(planned.path)
     if info is None:
@@ -238,18 +263,32 @@ def _prime_cache(conn: Connection, cfg: Config) -> None:
 
 def _rollback(conn: Connection, cfg: Config, manifest) -> List[str]:
     try:
-        backup_mod.restore(conn, cfg.safety.backup_dir, manifest)
-        _disable_scheduler(conn, manifest)
+        _restore_generation(conn, cfg, manifest)
         return backup_mod.verify_restore(conn, manifest)
     except Exception as exc:  # noqa: BLE001
         return [f"rollback raised: {exc}"]
 
 
-def _disable_scheduler(conn: Connection, manifest) -> None:
-    if manifest.scheduler != "systemd":
-        return
-    conn.sudo("systemctl disable --now linux-motd-refresh.timer 2>/dev/null || true")
-    conn.sudo("systemctl daemon-reload 2>/dev/null || true")
+def _restore_generation(conn: Connection, cfg: Config, manifest) -> List[str]:
+    """Restore files and put the refresh timer back to its state at backup time."""
+    systemd = manifest.scheduler == "systemd"
+    had_timer = any(f.path == TIMER_PATH and f.existed for f in manifest.files)
+
+    if systemd and not had_timer:
+        # Before the unit file goes: systemctl cannot disable a missing unit.
+        conn.sudo("systemctl disable --now linux-motd-refresh.timer 2>/dev/null || true")
+
+    actions = backup_mod.restore(conn, cfg.safety.backup_dir, manifest)
+
+    if systemd:
+        conn.sudo("systemctl daemon-reload 2>/dev/null || true")
+        if had_timer:
+            # An earlier installation is back, and it needs its timer.
+            conn.sudo(
+                "systemctl enable linux-motd-refresh.timer && "
+                "systemctl restart linux-motd-refresh.timer"
+            ).require("enable refresh timer", conn.host)
+    return actions
 
 
 # ---------------------------------------------------------------------------
@@ -264,13 +303,12 @@ def rollback(
     if not generation:
         return HostResult(
             host=conn.host,
-            status=STATUS_SKIPPED,
+            status=STATUS_FAILED,
             error=f"no backups found in {cfg.safety.backup_dir}",
         )
 
     manifest = backup_mod.read_manifest(conn, cfg.safety.backup_dir, generation)
-    actions = backup_mod.restore(conn, cfg.safety.backup_dir, manifest)
-    _disable_scheduler(conn, manifest)
+    actions = _restore_generation(conn, cfg, manifest)
     problems = backup_mod.verify_restore(conn, manifest)
 
     result = HostResult(
@@ -291,17 +329,17 @@ def remove(conn: Connection, cfg: Config) -> HostResult:
     Prefers rolling back the oldest generation, because that is the one taken
     before linux-motd first touched the host.
     """
-    generations = [
-        g for g in backup_mod.list_generations(conn, cfg.safety.backup_dir) if g[0].isdigit()
-    ]
-    if generations:
-        manifest = backup_mod.read_manifest(conn, cfg.safety.backup_dir, generations[0])
+    manifest = _baseline(conn, cfg)
+    actions: List[str] = []
+    problems: List[str] = []
+    if manifest is not None:
+        # Our own files are left to _blind_remove. Version 1.0.0 pruned the
+        # first generation, so the oldest one may hold an earlier installation.
+        ours = set(_own_paths(cfg))
+        manifest.files = [f for f in manifest.files if f.path not in ours]
         actions = backup_mod.restore(conn, cfg.safety.backup_dir, manifest)
-        _disable_scheduler(conn, manifest)
         problems = backup_mod.verify_restore(conn, manifest)
-    else:
-        actions = _blind_remove(conn, cfg)
-        problems = []
+    actions += _blind_remove(conn, cfg)
 
     conn.sudo(f"rm -rf {_shell_quote(cfg.install.conf_dir)}")
     conn.sudo(f"rm -rf {_shell_quote(cfg.install.cache_dir)}")
@@ -316,9 +354,50 @@ def remove(conn: Connection, cfg: Config) -> HostResult:
     return result
 
 
-def _blind_remove(conn: Connection, cfg: Config) -> List[str]:
-    """No manifest available. Remove only what this tool is known to install."""
-    targets = [
+def _baseline(conn: Connection, cfg: Config):
+    """Manifest of the oldest generation, or None when there is none."""
+    generations = [
+        g for g in backup_mod.list_generations(conn, cfg.safety.backup_dir) if g[0].isdigit()
+    ]
+    if not generations:
+        return None
+    return backup_mod.read_manifest(conn, cfg.safety.backup_dir, generations[0])
+
+
+def restore_plan(
+    conn: Connection, cfg: Config, plan: Plan, command: str, generation: Optional[str] = None
+) -> Plan:
+    """What `rollback` or `remove` would do, in a form the operator can approve."""
+    preview = Plan(host=plan.host, facts=plan.facts, hook=plan.hook, scheduler=plan.scheduler)
+
+    if command == "remove":
+        manifest = _baseline(conn, cfg)
+        ours = _own_paths(cfg)
+    else:
+        generation = generation or backup_mod.latest_generation(conn, cfg.safety.backup_dir)
+        if not generation:
+            return preview
+        manifest = backup_mod.read_manifest(conn, cfg.safety.backup_dir, generation)
+        ours = []
+
+    for path in ours:
+        preview.files.append(PlannedFile(path=path, action=ACTION_REMOVE))
+    for entry in manifest.files if manifest is not None else []:
+        if entry.path in ours:
+            continue
+        preview.files.append(
+            PlannedFile(
+                path=entry.path,
+                action=ACTION_MODIFY if entry.existed else ACTION_REMOVE,
+                note=f"restore from {manifest.generation}" if entry.existed else "",
+            )
+        )
+    return preview
+
+
+def _own_paths(cfg: Config) -> List[str]:
+    """Paths that only this tool installs."""
+    return [
         cfg.install.render_path,
         cfg.install.refresh_path,
         posixpath.join("/etc/profile.d", cfg.install.profile_name),
@@ -328,11 +407,16 @@ def _blind_remove(conn: Connection, cfg: Config) -> List[str]:
         "/etc/systemd/system/linux-motd-refresh.timer",
         "/etc/cron.d/linux-motd",
     ]
+
+
+def _blind_remove(conn: Connection, cfg: Config) -> List[str]:
+    """Remove what this tool is known to install, whatever the manifest says."""
+    targets = _own_paths(cfg)
     conn.sudo("systemctl disable --now linux-motd-refresh.timer 2>/dev/null || true")
     for path in targets:
-        conn.sudo(f"rm -f {_shell_quote(path)}")
+        conn.sudo(f"rm -f {_shell_quote(path)}").require(f"remove {path}", conn.host)
     conn.sudo("systemctl daemon-reload 2>/dev/null || true")
-    return targets
+    return [f"removed {path}" for path in targets]
 
 
 def verify(conn: Connection, plan: Plan, cfg: Config) -> HostResult:
@@ -351,6 +435,11 @@ def verify(conn: Connection, plan: Plan, cfg: Config) -> HostResult:
         scheduler=plan.scheduler,
         warnings=list(plan.warnings),
     )
+
+    if plan.blockers:
+        result.status = STATUS_FAILED
+        result.error = "; ".join(plan.blockers)
+        return result
 
     drifted: List[str] = []
     for planned in plan.files:

@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import yaml
 
@@ -111,21 +111,14 @@ class Config:
     thresholds: Dict[str, float] = field(default_factory=dict)
     path: Optional[str] = None
 
-    def field_enabled(self, name: str) -> bool:
-        """Field toggles are keyed by the short name, e.g. 'uptime'."""
-        value = self.fields.get(name, True)
-        if value == "auto":
-            return True
-        return bool(value)
-
 
 DEFAULT_FIELDS: Dict[str, Any] = {
     "hostname_fqdn": True,
     "primary_ip": True,
-    "all_ips": False,
+    "all_ips": True,
     "os_pretty": True,
     "kernel": True,
-    "arch": False,
+    "arch": True,
     "virt": True,
     "uptime": True,
     "loadavg": True,
@@ -141,6 +134,31 @@ DEFAULT_FIELDS: Dict[str, Any] = {
     "audit_summary": True,
     "harden_summary": True,
     "cache_age": True,
+}
+
+# Template fields each toggle switches off. Everything is on by default, because
+# the template already decides what is shown.
+TOGGLED_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "hostname_fqdn": ("host.fqdn",),
+    "primary_ip": ("host.ip4",),
+    "all_ips": ("host.ip4_all", "host.ip6_all"),
+    "os_pretty": ("os.pretty",),
+    "kernel": ("os.kernel",),
+    "arch": ("os.arch",),
+    "virt": ("host.virt",),
+    "uptime": ("sys.uptime", "sys.uptime_secs"),
+    "loadavg": ("sys.load1", "sys.load5", "sys.load15", "sys.load_per_core"),
+    "memory": ("sys.mem_used", "sys.mem_total", "sys.mem_pct"),
+    "swap": ("sys.swap_used", "sys.swap_total", "sys.swap_pct"),
+    "root_disk": ("disk.root_used", "disk.root_total", "disk.root_pct"),
+    "logged_in_users": ("sys.users",),
+    "pending_updates": ("pkg.updates",),
+    "security_updates": ("pkg.security_updates",),
+    "reboot_required": ("pkg.reboot_required",),
+    "failed_units": ("svc.failed_units", "svc.failed_list"),
+    "audit_summary": ("audit.last_run", "audit.pass", "audit.fail", "audit.profile"),
+    "harden_summary": ("harden.last_run", "harden.profile"),
+    "cache_age": ("meta.cache_age", "meta.cache_stale"),
 }
 
 DEFAULT_THRESHOLDS: Dict[str, float] = {
@@ -185,7 +203,7 @@ def load_config(path: Optional[str]) -> Config:
     if not os.path.exists(path):
         raise ConfigError(f"config not found: {path}")
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             raw = yaml.safe_load(handle) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"{path}: invalid YAML: {exc}") from exc
@@ -235,13 +253,7 @@ def _from_mapping(raw: Mapping[str, Any], origin: str = "<defaults>") -> Config:
             setattr(target, key, value)
 
     cfg.fields = dict(DEFAULT_FIELDS)
-    for key, value in (raw.get("fields") or {}).items():
-        if key not in DEFAULT_FIELDS:
-            raise ConfigError(
-                f"{origin}: unknown field toggle {key!r}. "
-                f"Known: {', '.join(sorted(DEFAULT_FIELDS))}"
-            )
-        cfg.fields[key] = value
+    cfg.fields.update(check_fields(raw.get("fields") or {}, origin))
 
     cfg.thresholds = dict(DEFAULT_THRESHOLDS)
     for key, value in (raw.get("thresholds") or {}).items():
@@ -256,6 +268,20 @@ def _from_mapping(raw: Mapping[str, Any], origin: str = "<defaults>") -> Config:
 
     _validate(cfg, origin)
     return cfg
+
+
+def check_fields(block: Mapping[str, Any], origin: str) -> Dict[str, Any]:
+    """Validate field toggles, from the config file or from one inventory host."""
+    for key, value in block.items():
+        if key not in DEFAULT_FIELDS:
+            raise ConfigError(
+                f"{origin}: unknown field toggle {key!r}. "
+                f"Known: {', '.join(sorted(DEFAULT_FIELDS))}"
+            )
+        # A quoted "false" is a non-empty string, so it would switch the field on.
+        if key != "extra_mounts" and value != "auto" and not isinstance(value, bool):
+            raise ConfigError(f"{origin}: fields.{key} must be true, false or auto")
+    return dict(block)
 
 
 def _validate(cfg: Config, origin: str) -> None:

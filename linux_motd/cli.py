@@ -36,16 +36,18 @@ from .errors import (
     UserAbort,
 )
 from .installer import (
-    HostResult,
     STATUS_FAILED,
     STATUS_ROLLED_BACK,
     STATUS_SKIPPED,
+    FileResult,
+    HostResult,
     apply_plan,
-    remove as remove_install,
-    rollback as rollback_install,
-    status as read_status,
-    verify as verify_install,
+    restore_plan,
 )
+from .installer import remove as remove_install
+from .installer import rollback as rollback_install
+from .installer import status as read_status
+from .installer import verify as verify_install
 from .planner import build_plan
 from .report import (
     Approver,
@@ -189,7 +191,7 @@ def _load_templates(
 ) -> Tuple[Template, Optional[Template]]:
     if not os.path.exists(args.template):
         raise TemplateError(f"template not found: {args.template}")
-    with open(args.template, "r", encoding="utf-8") as handle:
+    with open(args.template, encoding="utf-8") as handle:
         motd = parse(handle.read(), origin=args.template)
 
     issue = None
@@ -201,7 +203,7 @@ def _load_templates(
                 "Pre-auth banner support needs its own template; the motd template "
                 "cannot be reused because most of its fields are not permitted there."
             )
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             issue = parse(handle.read(), origin=path)
     return motd, issue
 
@@ -293,6 +295,9 @@ def _cmd_preview(
                 conn, host, cfg, facts, motd_template, issue_template,
                 adopt=cfg.issue.adopt_unmanaged,
             )
+            if plan.blockers:
+                printer.error("; ".join(plan.blockers))
+                return EXIT_HOST_FAILED
             render_file = next(
                 (f for f in plan.files if f.path == cfg.install.render_path), None
             )
@@ -300,9 +305,12 @@ def _cmd_preview(
                 printer.error("nothing to preview")
                 return EXIT_NOTHING
 
+            # There is no tty here, and without this the renderer stays silent.
             result = conn.sudo_script(
-                render_file.content + "\n", timeout=cfg.ssh.timeout
-            )
+                "LINUX_MOTD_STATIC=1\nexport LINUX_MOTD_STATIC\n"
+                + render_file.content + "\n",
+                timeout=cfg.ssh.timeout,
+            ).require("render", host.name)
             printer.write()
             printer.write(printer.dim(f"--- {host.name}: rendered banner ---"))
             sys.stdout.write(result.stdout)
@@ -380,8 +388,13 @@ def _run_fleet(
         try:
             if aborted:
                 results.append(HostResult(host=host.name, status=STATUS_SKIPPED,
-                                          error="aborted before this host"))
+                                          error="aborted before this host",
+                                          aborted=True))
                 continue
+
+            restoring = args.command in ("rollback", "remove")
+            if restoring:
+                plan = restore_plan(conn, cfg, plan, args.command, args.generation)
 
             with _print_lock:
                 render_plan(plan, printer)
@@ -390,18 +403,24 @@ def _run_fleet(
                 results.append(_readonly_command(args.command, conn, plan, cfg, printer))
                 continue
 
-            if args.command == "rollback":
-                results.append(rollback_install(conn, cfg, args.generation))
-                continue
-
-            if args.command == "remove":
-                if not args.yes and not approver.ask(plan):
+            if restoring:
+                if args.dry_run:
+                    results.append(_dry_run_result(plan, args.command, cfg))
+                    continue
+                if plan.files and not approver.ask(plan):
                     results.append(HostResult(host=host.name, status=STATUS_SKIPPED))
                     continue
-                results.append(remove_install(conn, cfg))
+                if args.command == "rollback":
+                    results.append(rollback_install(conn, cfg, args.generation))
+                else:
+                    results.append(remove_install(conn, cfg))
                 continue
 
             # push
+            if plan.blockers:
+                results.append(apply_plan(conn, plan, cfg, dry_run=args.dry_run))
+                continue
+
             if plan.needs_adoption and not args.dry_run:
                 _handle_adoption(conn, plan, cfg, approver, args, printer, host,
                                  motd_template, issue_template)
@@ -423,17 +442,33 @@ def _run_fleet(
         except UserAbort as exc:
             aborted = True
             results.append(HostResult(host=host.name, status=STATUS_SKIPPED,
-                                      error=str(exc)))
+                                      error=str(exc), aborted=True))
         except PartialApplyError as exc:
             results.append(HostResult(host=host.name, status=STATUS_ROLLED_BACK,
                                       error=str(exc)))
         except (HostError, FleetError) as exc:
             results.append(HostResult(host=host.name, status=STATUS_FAILED,
                                       error=str(exc)))
+        except Exception as exc:  # noqa: BLE001 - one host never ends the run
+            results.append(HostResult(host=host.name, status=STATUS_FAILED,
+                                      error=f"{type(exc).__name__}: {exc}"))
         finally:
             conn.close()
 
     return results
+
+
+def _dry_run_result(plan, command: str, cfg: Config) -> HostResult:
+    if not plan.files:
+        return HostResult(host=plan.host, status=STATUS_FAILED,
+                          error=f"no backups found in {cfg.safety.backup_dir}")
+    return HostResult(
+        host=plan.host,
+        status="changed",
+        hook=plan.hook,
+        scheduler=plan.scheduler,
+        files=[FileResult(path=f.path, action=f.action, note=f.note) for f in plan.files],
+    )
 
 
 def _readonly_command(
@@ -448,6 +483,10 @@ def _readonly_command(
             printer.write(f"  {summary}")
         return HostResult(host=plan.host, status="unchanged", hook=plan.hook,
                           scheduler=plan.scheduler)
+    if plan.blockers:
+        return HostResult(host=plan.host, status=STATUS_FAILED, hook=plan.hook,
+                          scheduler=plan.scheduler, warnings=list(plan.warnings),
+                          error="; ".join(plan.blockers))
     return HostResult(
         host=plan.host,
         status="changed" if plan.changed else "unchanged",
@@ -516,6 +555,8 @@ def _exit_code(results: Sequence[HostResult]) -> int:
         return EXIT_PARTIAL
     if any(r.status == STATUS_FAILED for r in results):
         return EXIT_HOST_FAILED
+    if any(r.aborted for r in results):
+        return EXIT_ABORTED
     if not results:
         return EXIT_NOTHING
     return EXIT_OK
