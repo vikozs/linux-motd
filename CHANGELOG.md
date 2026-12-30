@@ -4,6 +4,45 @@ All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-30
+
+### Changed
+
+- RHEL, Rocky and Alma 8/9 now default to the `pam` hook instead of `both`, which printed the
+  whole banner twice at an interactive login. Values there are as fresh as the refresh timer;
+  set `hook: profile` for live ones.
+- A push removes the banner file of a previously used hook mode.
+- `rollback` asks for approval like `push` and `remove`. Unattended runs need `--yes`.
+- Exit codes match the documentation: `4` when the operator quits or an approval is needed
+  without a terminal, `1` for a blocked host and for a rollback without backups. Both used to
+  return `0`.
+- The `fields` toggles now work: a disabled field renders as blank. `all_ips` and `arch`
+  default to true, because the template already decides what is shown. If your config file sets
+  them to false and your template uses them, they are now blank.
+
+### Fixed
+
+- File modes are read through symlinks. For a symlinked `update-motd.d` script the recorded
+  mode was that of the link, and rollback applied it to the script. Modes written by 1.0.0 are
+  recognised and not applied.
+- `rollback --dry-run` and `remove --dry-run` no longer change the host. They list what would
+  be restored or removed.
+- `remove` works after any number of pushes. Pruning used to delete the backup it needs, which
+  left an earlier version of the banner installed. Hosts already in that state are cleaned too.
+- Rolling back to an earlier installation keeps the refresh timer enabled.
+- `preview` shows the banner. It was always empty.
+- The login path no longer calls `hostname -f`, which could wait for DNS at every login.
+- A second `push` with the same template makes no changes on RHEL 8/9, and `verify` no longer
+  reports the generated file as drift.
+- A dropped connection or an unexpected error on one host no longer ends the whole run.
+- A failed `stat` or read on the target is an error instead of "the file does not exist", so
+  rollback cannot delete a file that was there.
+- `!requiretty` in sudoers is no longer mistaken for `requiretty`.
+
+### Added
+
+- End-to-end tests that run the generated commands against a fake host directory.
+
 ## [1.0.0] - 2026-07-30
 
 First release.

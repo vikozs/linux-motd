@@ -1,6 +1,5 @@
 """Report generation and formula neutralisation."""
 
-import os
 from datetime import datetime, timezone
 
 from linux_motd.installer import FileResult, HostResult

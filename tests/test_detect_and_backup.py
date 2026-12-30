@@ -71,14 +71,9 @@ def test_selinux_disabled_is_exact_not_substring():
     assert facts.selinux == "disabled"
 
 
-def test_rhel9_recommends_both_when_live_fields_wanted():
-    # motd.d drop-ins are static, so pam alone cannot show uptime or load.
-    facts = parse_detect(RHEL9)
-    assert facts.recommended_hook(live_fields=True) == "both"
-
-
-def test_rhel9_recommends_pam_when_live_fields_not_needed():
-    assert parse_detect(RHEL9).recommended_hook(live_fields=False) == "pam"
+def test_rhel9_uses_one_mechanism():
+    # "both" prints the whole banner twice at an interactive login.
+    assert parse_detect(RHEL9).recommended_hook() == "pam"
 
 
 def test_rhel7_falls_back_to_profile():

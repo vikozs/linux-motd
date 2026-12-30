@@ -43,6 +43,17 @@ if [ -r /etc/os-release ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Full host name
+# ---------------------------------------------------------------------------
+# This can wait for DNS, which is why the login path does not do it.
+if command -v timeout >/dev/null 2>&1; then
+    FQDN=$(timeout 10 hostname -f 2>/dev/null)
+else
+    FQDN=$(hostname -f 2>/dev/null)
+fi
+case "$FQDN" in *[!A-Za-z0-9.-]*) FQDN="" ;; esac
+
+# ---------------------------------------------------------------------------
 # Pending updates
 # ---------------------------------------------------------------------------
 # dnf check-update communicates by EXIT CODE, not by output text:
@@ -141,6 +152,7 @@ tmp="$CACHE_FILE.tmp.$$"
 {
     printf 'LM_CACHE_VERSION=%s\n' "$CACHE_VERSION"
     printf 'LM_CACHE_WRITTEN=%s\n' "$(date +%s)"
+    [ -n "$FQDN" ] && printf 'LM_HOST_FQDN=%s\n' "$FQDN"
     [ -n "$PKG_UPDATES" ] && printf 'LM_PKG_UPDATES=%s\n' "$PKG_UPDATES"
     [ -n "$PKG_SECURITY" ] && printf 'LM_PKG_SECURITY=%s\n' "$PKG_SECURITY"
     printf 'LM_PKG_REBOOT=%s\n' "$PKG_REBOOT"

@@ -105,7 +105,7 @@ There is no single MOTD mechanism across a mixed fleet, so the tool detects and 
 | Family | Mechanism | Notes |
 |---|---|---|
 | Debian, Ubuntu | `/etc/update-motd.d/` | pam **executes** these. Native dynamic support. |
-| RHEL/Rocky/Alma 8, 9 | `/etc/motd.d/` | pam **reads** these as static text. Never executes them. The refresh timer writes the rendered output here. |
+| RHEL/Rocky/Alma 8, 9 | `/etc/motd.d/` | pam **reads** these as static text. Never executes them. The refresh timer writes the rendered output here, so live fields are up to one refresh interval old. |
 | RHEL/CentOS 7 | `/etc/profile.d/` | That pam version reads `/etc/motd` only. |
 
 Three hook modes, auto-detected, overridable per group:
@@ -114,7 +114,12 @@ Three hook modes, auto-detected, overridable per group:
   non-bash shells. Live fields are as fresh as the timer.
 - **`profile`** — a `/etc/profile.d` script calls the renderer at shell start. Every field
   is live. Bash/sh login shells only.
-- **`both`** — static banner plus a live block. Default on RHEL 8/9.
+- **`both`**: the static banner for every login type plus the live one from `profile.d`. An
+  interactive bash login shows the whole banner twice, so this is never picked automatically.
+
+Automatic detection picks `pam` where pam can show the banner and `profile` elsewhere. For
+live values on RHEL 8/9 set `hook: profile`. Changing the mode removes the file the previous
+mode installed.
 
 ### Fast path and slow path
 
@@ -128,6 +133,9 @@ and backup jobs. So the split is enforced from the first commit:
 
 If the cache is missing or corrupt, the fast path omits those fields silently. It never
 blocks a login.
+
+The full host name comes from `/etc/hostname`, `/etc/hosts` or the cache. Only the refresh
+timer asks DNS.
 
 ## Safety
 
@@ -143,8 +151,11 @@ blocks a login.
 - **Per-host atomicity.** If any file in the set fails, the whole host rolls back.
 - **Foreign management detection.** cloud-init, Puppet, Ansible and Salt markers are
   detected and reported rather than silently overwritten.
-- **Approval gate.** Unified diff per host, then `y / n / a / q / d`. `--dry-run` writes
-  nothing; `--yes` skips prompts for automation and still takes backups.
+- **Approval gate.** Unified diff per host, then `y / n / a / q / d`, for `push`, `rollback`
+  and `remove`. `--dry-run` writes nothing; `--yes` skips prompts for automation and still
+  takes backups.
+- **The first backup stays.** Pruning keeps the generation taken before linux-motd first
+  touched the host, because `remove` restores it, and the most recent one.
 
 ### The scp problem
 

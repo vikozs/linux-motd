@@ -249,7 +249,7 @@ def test_profile_hook_is_silent_in_a_non_interactive_shell():
     hook = hook.replace("@VERSION@", "test").replace("@BUILD_STAMP@", "test")
     script = f"{hook}\n"
     proc = subprocess.run(
-        [SH, "-c", f". /dev/stdin"], input=script, capture_output=True, text=True
+        [SH, "-c", ". /dev/stdin"], input=script, capture_output=True, text=True
     )
     assert proc.stdout == "", (
         "profile.d hook produced output in a non-interactive shell; "
@@ -262,7 +262,7 @@ def test_profile_hook_is_silent_when_stdout_is_a_pipe():
     hook = load_asset("profile_hook.sh").replace("@RENDER_PATH@", "/bin/echo")
     hook = hook.replace("@VERSION@", "test").replace("@BUILD_STAMP@", "test")
     proc = subprocess.run(
-        [SH, "-c", f"set -i; . /dev/stdin | cat"],
+        [SH, "-c", "set -i; . /dev/stdin | cat"],
         input=hook,
         capture_output=True,
         text=True,

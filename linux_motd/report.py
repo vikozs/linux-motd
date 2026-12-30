@@ -96,10 +96,12 @@ def render_plan(plan: Plan, printer: Printer, *, show_diff: bool = True) -> None
         label = ACTION_LABELS.get(planned.action, planned.action)
         if planned.action == "chmod":
             detail = f"-> {planned.new_mode}"
+        elif planned.content is None:
+            detail = ""
         else:
             detail = f"({planned.size()} B)"
         line = f"  {planned.path:<44} {label:<10} {detail}"
-        printer.write(line)
+        printer.write(line.rstrip())
         if planned.note:
             printer.write(printer.dim(f"      {planned.note}"))
 
