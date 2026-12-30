@@ -10,17 +10,19 @@ from __future__ import annotations
 import difflib
 import hashlib
 import posixpath
+import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 from linux_fleet_common import ResolvedHost
 
+from . import backup as backup_mod
 from . import fields as field_registry
 from . import issue as issue_mod
-from .config import TOGGLED_FIELDS, Config, check_fields
+from .config import CRON_LIMIT, TOGGLED_FIELDS, Config, cron_schedule, host_settings
 from .detect import HostFacts, is_foreign_managed
 from .errors import TemplateError
-from .ssh_exec import Connection
+from .ssh_exec import Connection, encode
 from .template import Template, compile_shell, render_python, validate
 from .version import CACHE_VERSION, __version__, build_stamp
 
@@ -29,6 +31,10 @@ try:
 except ImportError:  # pragma: no cover - Python 3.8 fallback
     _resource_files = None
 
+
+TIMER_PATH = "/etc/systemd/system/linux-motd-refresh.timer"
+SERVICE_PATH = "/etc/systemd/system/linux-motd-refresh.service"
+CRON_PATH = "/etc/cron.d/linux-motd"
 
 ACTION_CREATE = "create"
 ACTION_MODIFY = "modify"
@@ -53,7 +59,7 @@ class PlannedFile:
     def new_sha(self) -> Optional[str]:
         if self.content is None:
             return None
-        return hashlib.sha256(self.content.encode("utf-8")).hexdigest()
+        return hashlib.sha256(encode(self.content)).hexdigest()
 
     def diff(self, context: int = 3) -> str:
         if self.content is None:
@@ -71,7 +77,7 @@ class PlannedFile:
         )
 
     def size(self) -> int:
-        return len(self.content.encode("utf-8")) if self.content else 0
+        return len(encode(self.content)) if self.content else 0
 
 
 @dataclass
@@ -86,10 +92,11 @@ class Plan:
     distro_scripts_to_disable: Dict[str, str] = field(default_factory=dict)
     scheduler: str = "none"
     rendered_issue: Optional[str] = None
+    timer_off: bool = False  # the unit files may be right and the timer still stopped
 
     @property
     def changed(self) -> bool:
-        return any(f.action != ACTION_UNCHANGED for f in self.files)
+        return self.timer_off or any(f.action != ACTION_UNCHANGED for f in self.files)
 
     @property
     def touched_paths(self) -> List[str]:
@@ -118,9 +125,8 @@ def load_asset(name: str) -> str:
 
 
 def _substitute(text: str, mapping: Dict[str, str]) -> str:
-    for key, value in mapping.items():
-        text = text.replace(f"@{key}@", value)
-    return text
+    # One pass, so that a value containing @META@ is left alone.
+    return re.sub(r"@([A-Z_]+)@", lambda m: mapping.get(m.group(1), m.group(0)), text)
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +138,7 @@ def meta_context(host: ResolvedHost, cfg: Config) -> Dict[str, str]:
     """Inventory vars, exposed to templates as meta.*"""
     context: Dict[str, str] = {}
     for key, value in host.vars.items():
+        key = str(key)
         if isinstance(value, bool):
             context[key] = "1" if value else ""
         elif value is None:
@@ -148,23 +155,21 @@ def build_render_script(
     facts: HostFacts,
 ) -> str:
     """Prelude plus the compiled template body."""
-    motd_cfg = host.tool("motd") or {}
-    field_cfg = motd_cfg.get("fields") or {}
-
-    extra_mounts = field_cfg.get("extra_mounts", cfg.fields.get("extra_mounts") or [])
-    thresholds = dict(cfg.thresholds)
-    thresholds.update(field_cfg.get("thresholds") or {})
+    settings = host_settings(host, cfg)
     blanked = "\n".join(
         f"{field_registry.shell_var(name)}=''" for name in disabled_fields(host, cfg)
     )
 
     threshold_lines = "\n".join(
-        f"LM_TH_{key}='{value}'" for key, value in sorted(thresholds.items())
+        f"LM_TH_{key}='{value}'" for key, value in sorted(settings.thresholds.items())
     )
 
+    # Every local user can read the script, and the inventory is shared with other
+    # tools, so only what the template shows goes in.
     meta = meta_context(host, cfg)
+    used = [n for n in template.referenced() if n.startswith("meta.") and n[5:] in meta]
     meta_lines = "\n".join(
-        f"LM_META_{key.upper()}='{_sq(value)}'" for key, value in sorted(meta.items())
+        f"{field_registry.shell_var(name)}='{_sq(meta[name[5:]])}'" for name in sorted(used)
     )
 
     prelude = _substitute(
@@ -172,14 +177,15 @@ def build_render_script(
         {
             "VERSION": __version__,
             "BUILD_STAMP": build_stamp(),
-            "TEMPLATE_ORIGIN": template.origin,
+            # A file name lands in a comment; a line break would end the comment.
+            "TEMPLATE_ORIGIN": re.sub(
+                r"[^\w. -]", "?", re.split(r"[/\\]", template.origin)[-1]),
             "CACHE_DIR": cfg.install.cache_dir,
             "CACHE_VERSION": str(CACHE_VERSION),
             "STALE_AFTER": str(cfg.install.stale_after),
             "COLOR": cfg.render.color,
             "MARKERS": "1" if cfg.render.markers else "0",
-            "WIDTH": str(cfg.render.width),
-            "EXTRA_MOUNTS": " ".join(extra_mounts),
+            "EXTRA_MOUNTS": " ".join(settings.fields.get("extra_mounts") or []),
             "MAX_RENDER_MS": str(cfg.render.max_render_ms),
             "THRESHOLDS": threshold_lines,
             "META": meta_lines,
@@ -190,10 +196,7 @@ def build_render_script(
 
 def disabled_fields(host: ResolvedHost, cfg: Config) -> List[str]:
     """Template fields switched off by `fields`, with the host's own settings on top."""
-    toggles = dict(cfg.fields)
-    own = dict((host.tool("motd") or {}).get("fields") or {})
-    own.pop("thresholds", None)
-    toggles.update(check_fields(own, f"inventory, {host.name}"))
+    toggles = host_settings(host, cfg).fields
     return [
         name
         for toggle, names in TOGGLED_FIELDS.items()
@@ -207,8 +210,7 @@ def _sq(value: str) -> str:
 
 
 def resolve_hook(cfg: Config, host: ResolvedHost, facts: HostFacts) -> str:
-    motd_cfg = host.tool("motd") or {}
-    requested = motd_cfg.get("hook", cfg.install.hook)
+    requested = host_settings(host, cfg).hook
     if requested != "auto":
         return requested
     return facts.recommended_hook()
@@ -230,6 +232,38 @@ def _static_target(cfg: Config, facts: HostFacts, hook: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
+def check_host(
+    host: ResolvedHost,
+    cfg: Config,
+    motd_template: Optional[Template],
+    issue_template: Optional[Template] = None,
+) -> None:
+    """Everything about a host that can be wrong before anyone connects to it."""
+    host_settings(host, cfg)
+    meta = meta_context(host, cfg)
+    try:
+        if motd_template is not None:
+            validate(motd_template, meta_ok=list(meta))
+        if issue_template is not None:
+            render_issue(cfg, issue_template, meta)
+    except TemplateError as exc:
+        raise TemplateError(f"{host.name}: {exc}") from exc
+
+
+def render_issue(cfg: Config, template: Template, meta: Dict[str, str]) -> str:
+    """The text of the pre-auth banner, as a visitor should see it."""
+    validate(template, meta_ok=list(meta), issue_mode=True)
+    context: Dict[str, Any] = {f"meta.{k}": v for k, v in meta.items()}
+    rendered = render_python(template, context)
+    missing = issue_mod.missing_phrases(rendered, cfg.issue.required_phrases)
+    if missing:
+        raise TemplateError(
+            "required phrase(s) missing from the rendered pre-auth banner: "
+            + ", ".join(repr(m) for m in missing)
+        )
+    return rendered
+
+
 def build_plan(
     conn: Connection,
     host: ResolvedHost,
@@ -238,8 +272,9 @@ def build_plan(
     motd_template: Template,
     issue_template: Optional[Template] = None,
     *,
-    adopt: bool = False,
+    adopt: Collection[str] = (),
 ) -> Plan:
+    """adopt: issue files with hand-written content that may be changed."""
     hook = resolve_hook(cfg, host, facts)
     plan = Plan(host=host.name, facts=facts, hook=hook)
     plan.warnings.extend(facts.warnings)
@@ -301,6 +336,8 @@ def build_plan(
             )
 
     _drop_other_hooks(plan, conn, cfg)
+    if static_target != "/etc/motd" and _refresh_writes(conn, cfg, "/etc/motd"):
+        _give_back_motd(plan, conn, cfg)
 
     # -- slow path ---------------------------------------------------------
     refresh_body = _substitute(
@@ -314,6 +351,7 @@ def build_plan(
             "STATIC_TARGET": static_target or "",
             "AUDIT_RESULT": "/var/lib/linux-audit/last-run.json",
             "HARDEN_RESULT": "/var/lib/linux-harden/last-run.json",
+            "EXTRA_MOUNTS": " ".join(host_settings(host, cfg).fields.get("extra_mounts") or []),
         },
     )
     _add(plan, conn, cfg.install.refresh_path, refresh_body, mode=0o755)
@@ -335,30 +373,34 @@ def build_plan(
                 "SPLAY": f"{cfg.install.refresh_splay}s",
             },
         )
-        _add(plan, conn, "/etc/systemd/system/linux-motd-refresh.service", service)
-        _add(plan, conn, "/etc/systemd/system/linux-motd-refresh.timer", timer)
+        _add(plan, conn, SERVICE_PATH, service)
+        _add(plan, conn, TIMER_PATH, timer)
+        state = conn.sudo("systemctl is-active linux-motd-refresh.timer").stdout.strip()
+        plan.timer_off = state != "active"
     else:
-        minutes = max(1, cfg.install.refresh_interval // 60)
-        cron = (
-            f"# linux-motd {__version__} build {build_stamp()}\n"
-            f"# Randomised sleep replaces the systemd timer's RandomizedDelaySec.\n"
-            f"*/{minutes} * * * * root sleep $((RANDOM \\% {cfg.install.refresh_splay})); "
-            f"{cfg.install.refresh_path} >/dev/null 2>&1\n"
-        )
-        _add(plan, conn, "/etc/cron.d/linux-motd", cron, mode=0o644)
+        schedule = cron_schedule(cfg.install.refresh_interval)
+        if schedule is None:
+            plan.blockers.append(CRON_LIMIT)
+            return plan
+        _add(plan, conn, CRON_PATH, _cron_file(host, cfg, schedule), mode=0o644)
+
+    _drop(plan, conn, [CRON_PATH] if scheduler == "systemd" else [TIMER_PATH, SERVICE_PATH],
+          f"left over from another scheduler, this host uses {scheduler}")
 
     # -- distro scripts ----------------------------------------------------
     # chmod -x, mode recorded, restored on remove. Moving them aside loses to an
     # apt upgrade that recreates the original and leaves a stale copy behind.
     if cfg.safety.disable_distro_motd_scripts and facts.distro_motd_scripts:
+        own = posixpath.join("/etc/update-motd.d", cfg.install.update_motd_name)
         for path, mode in facts.distro_motd_scripts.items():
-            if mode and mode.endswith(("1", "3", "5", "7")):
+            # Any execute bit: pam runs these as root, so the owner's is enough.
+            if path != own and mode and int(mode, 8) & 0o111:
                 plan.distro_scripts_to_disable[path] = mode
                 plan.files.append(
                     PlannedFile(
                         path=path,
                         action=ACTION_CHMOD,
-                        new_mode="644",
+                        new_mode=oct(int(mode, 8) & ~0o111)[2:],
                         note=f"disable distro script (was {mode}, restored on remove)",
                     )
                 )
@@ -383,31 +425,21 @@ def _plan_issue(
     template: Template,
     meta: Dict[str, str],
     *,
-    adopt: bool,
+    adopt: Collection[str],
 ) -> None:
-    validate(template, meta_ok=list(meta), issue_mode=True)
-
-    context: Dict[str, Any] = {f"meta.{k}": v for k, v in meta.items()}
-    rendered = render_python(template, context)
-    if cfg.issue.escape_backslashes:
-        rendered = issue_mod.escape_backslashes(rendered)
-
-    missing = issue_mod.missing_phrases(rendered, cfg.issue.required_phrases)
-    if missing:
-        raise TemplateError(
-            "required phrase(s) missing from the rendered pre-auth banner: "
-            + ", ".join(repr(m) for m in missing)
-        )
+    rendered = render_issue(cfg, template, meta)
     plan.rendered_issue = rendered
 
     for path in cfg.issue.paths:
         existing = conn.read_file(path)
+        # Only getty expands backslashes; sshd would show the doubled ones.
+        escape = cfg.issue.escape_backslashes and issue_mod.read_by_getty(path)
         content, needs_adoption = issue_mod.compose(
             existing,
-            rendered,
+            issue_mod.escape_backslashes(rendered) if escape else rendered,
             begin=cfg.issue.sentinel_begin,
             end=cfg.issue.sentinel_end,
-            adopt=adopt,
+            adopt=path in adopt,
         )
         if needs_adoption:
             plan.needs_adoption.append(path)
@@ -416,7 +448,13 @@ def _plan_issue(
                 "It will not be modified without --adopt."
             )
             continue
-        _add(plan, conn, path, content, mode=0o644, existing=existing)
+        mode, owner = 0o644, "root:root"
+        info = None if cfg.issue.manage_mode or existing is None else conn.stat_file(path)
+        if info:
+            # linux-harden owns these two unless manage_mode says otherwise.
+            mode = int(info.get("mode") or "644", 8)
+            owner = info.get("owner") or owner
+        _add(plan, conn, path, content, mode=mode, owner=owner, existing=existing, info=info)
 
     if cfg.issue.report_effective_banner:
         target = "/etc/issue.net"
@@ -437,26 +475,61 @@ def _refresh_writes(conn: Connection, cfg: Config, target: str) -> bool:
     return f"STATIC_TARGET='{target}'" in script.splitlines()
 
 
+def _cron_file(host: ResolvedHost, cfg: Config, schedule: str) -> str:
+    # A fixed delay per host spreads the fleet out. Cron runs /bin/sh, which has no
+    # $RANDOM on Debian, and its short PATH hides ip and restorecon.
+    delay = 0
+    if cfg.install.refresh_splay:
+        digest = hashlib.sha256(host.name.encode("utf-8")).hexdigest()
+        delay = int(digest[:8], 16) % cfg.install.refresh_splay
+    wait = f"sleep {delay}; " if delay else ""
+    return (
+        f"# linux-motd {__version__} build {build_stamp()}\n"
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
+        "# The delay is different on every host, like the timer's RandomizedDelaySec.\n"
+        f"{schedule} root {wait}{cfg.install.refresh_path} >/dev/null 2>&1\n"
+    )
+
+
 def _drop_other_hooks(plan: Plan, conn: Connection, cfg: Config) -> None:
     """Remove our banner files of another hook mode, or the banner shows twice."""
+    _drop(
+        plan,
+        conn,
+        [
+            posixpath.join("/etc/profile.d", cfg.install.profile_name),
+            posixpath.join("/etc/motd.d", cfg.install.motd_d_name),
+            posixpath.join("/etc/update-motd.d", cfg.install.update_motd_name),
+        ],
+        f"left over from another hook mode, not used by {plan.hook!r}",
+    )
+
+
+def _drop(plan: Plan, conn: Connection, paths: List[str], note: str) -> None:
     planned = set(plan.touched_paths)
-    for path in (
-        posixpath.join("/etc/profile.d", cfg.install.profile_name),
-        posixpath.join("/etc/motd.d", cfg.install.motd_d_name),
-        posixpath.join("/etc/update-motd.d", cfg.install.update_motd_name),
-    ):
+    for path in paths:
         if path in planned:
             continue
         existing = conn.read_file(path)
         if existing is not None:
             plan.files.append(
-                PlannedFile(
-                    path=path,
-                    action=ACTION_REMOVE,
-                    current_content=existing,
-                    note=f"left over from another hook mode, not used by {plan.hook!r}",
-                )
+                PlannedFile(path=path, action=ACTION_REMOVE, current_content=existing, note=note)
             )
+
+
+def _give_back_motd(plan: Plan, conn: Connection, cfg: Config) -> None:
+    """The timer no longer writes /etc/motd, so the last banner would stay in it."""
+    before = backup_mod.baseline(conn, cfg.safety.backup_dir)
+    entry = next((f for f in before.files if f.path == "/etc/motd"), None) if before else None
+    if entry is None or conn.read_file("/etc/motd") is None:
+        return
+    if not entry.existed:
+        _drop(plan, conn, ["/etc/motd"], "holds the banner of another hook mode")
+        return
+    original = conn.read_file(posixpath.join(cfg.safety.backup_dir, entry.backup or ""))
+    if original is not None:
+        _add(plan, conn, "/etc/motd", original, mode=int(entry.mode or "644", 8),
+             owner=entry.owner or "root:root", note="the content from before linux-motd")
 
 
 def _add(
@@ -470,21 +543,35 @@ def _add(
     note: str = "",
     existing: Optional[str] = None,
     generated: bool = False,
+    info: Optional[Dict[str, str]] = None,
 ) -> None:
     """generated: the host rewrites this file itself, so its content is not drift."""
     if existing is None:
         existing = conn.read_file(path)
     current_sha = (
-        hashlib.sha256(existing.encode("utf-8")).hexdigest()
+        hashlib.sha256(encode(existing)).hexdigest()
         if existing is not None
         else None
     )
-    new_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    new_sha = hashlib.sha256(encode(content)).hexdigest()
 
     if existing is None:
         action = ACTION_CREATE
-    elif generated or current_sha == new_sha:
+    elif generated:
         action = ACTION_UNCHANGED
+    elif current_sha == new_sha:
+        action = ACTION_UNCHANGED
+        # The right content does nothing without the right mode.
+        info = info or conn.stat_file(path) or {}
+        wrong = [
+            f"{what} is {found}, should be {wanted}"
+            for what, found, wanted in (
+                ("mode", info.get("mode"), oct(mode)[2:]), ("owner", info.get("owner"), owner))
+            if found and found != wanted
+        ]
+        if wrong:
+            action = ACTION_MODIFY
+            note = "; ".join(wrong)
     else:
         action = ACTION_MODIFY
 
@@ -516,7 +603,7 @@ def _check_foreign(plan: Plan, cfg: Config, facts: HostFacts) -> None:
 
 
 def _check_space(plan: Plan, cfg: Config, facts: HostFacts) -> None:
-    if facts.free_kb_var and facts.free_kb_var < cfg.safety.require_free_kb:
+    if facts.free_kb_var is not None and facts.free_kb_var < cfg.safety.require_free_kb:
         plan.blockers.append(
             f"only {facts.free_kb_var} KB free in /var, "
             f"{cfg.safety.require_free_kb} KB required for backups"

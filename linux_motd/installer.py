@@ -23,18 +23,20 @@ from .planner import (
     ACTION_MODIFY,
     ACTION_REMOVE,
     ACTION_UNCHANGED,
+    CRON_PATH,
+    SERVICE_PATH,
+    TIMER_PATH,
     Plan,
     PlannedFile,
 )
 from .ssh_exec import Connection, _shell_quote
-
-TIMER_PATH = "/etc/systemd/system/linux-motd-refresh.timer"
 
 STATUS_CHANGED = "changed"
 STATUS_UNCHANGED = "unchanged"
 STATUS_SKIPPED = "skipped"
 STATUS_FAILED = "failed"
 STATUS_ROLLED_BACK = "rolled_back"
+STATUS_DRIFTED = "drifted"
 
 
 @dataclass
@@ -61,6 +63,7 @@ class HostResult:
     warnings: List[str] = field(default_factory=list)
     error: Optional[str] = None
     aborted: bool = False
+    drift: List[str] = field(default_factory=list)
 
 
 def apply_plan(
@@ -87,7 +90,7 @@ def apply_plan(
         return result
 
     pending = [f for f in plan.files if f.action != ACTION_UNCHANGED]
-    if not pending:
+    if not plan.changed:
         return result
 
     if dry_run:
@@ -95,13 +98,9 @@ def apply_plan(
         result.files = [FileResult(path=f.path, action=f.action) for f in pending]
         return result
 
-    # -- directories -------------------------------------------------------
-    for directory in (cfg.install.conf_dir, cfg.install.cache_dir):
-        conn.sudo(
-            f"mkdir -p {_shell_quote(directory)} && chmod 0755 {_shell_quote(directory)}"
-        ).require(f"create {directory}", conn.host)
-
     # -- backup, before anything changes -----------------------------------
+    cache = cfg.install.cache_dir
+    new_cache = conn.stat_file(cache) is None
     manifest = backup_mod.take_backup(
         conn,
         [f.path for f in plan.files],
@@ -110,12 +109,21 @@ def apply_plan(
         require_free_kb=cfg.safety.require_free_kb,
         distro_script_modes=plan.distro_scripts_to_disable,
         scheduler=plan.scheduler,
+        created_dirs=[cache] if new_cache else [],
     )
     result.backup_generation = manifest.generation
 
     selinux_active = plan.facts.selinux != "disabled"
+    if new_cache:
+        # Only a directory of our own gets a mode from us.
+        conn.sudo(
+            f"mkdir -p {_shell_quote(cache)} && chmod 0755 {_shell_quote(cache)}"
+        ).require(f"create {cache}", conn.host)
 
     try:
+        if any(f.path == TIMER_PATH and f.action == ACTION_REMOVE for f in pending):
+            # Before the unit file goes: systemctl cannot disable a missing unit.
+            conn.sudo("systemctl disable --now linux-motd-refresh.timer 2>/dev/null || true")
         for planned in pending:
             if planned.action == ACTION_CHMOD:
                 _apply_chmod(conn, planned)
@@ -149,7 +157,7 @@ def apply_plan(
                 selinux=selinux_active,
             )
 
-            verified = True
+            verified = False
             if cfg.safety.verify_after_write:
                 verified = _verify_file(conn, planned, selinux_active)
 
@@ -164,20 +172,24 @@ def apply_plan(
             )
 
         _enable_scheduler(conn, plan, cfg)
-        _prime_cache(conn, cfg)
+        complaint = _prime_cache(conn, cfg)
+        if complaint:
+            result.warnings.append(f"the renderer complains: {complaint}")
 
-    except Exception as exc:  # noqa: BLE001 - every failure path rolls back
+    # Ctrl-C included: it must not leave half an installation behind either.
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+        result.aborted = isinstance(exc, KeyboardInterrupt)
+        reason = "interrupted by the operator" if result.aborted else str(exc)
+        result.error = reason
         if not cfg.safety.rollback_on_partial:
             result.status = STATUS_FAILED
-            result.error = str(exc)
             return result
 
         problems = _rollback(conn, cfg, manifest)
         result.status = STATUS_ROLLED_BACK
-        result.error = str(exc)
         if problems:
             raise PartialApplyError(
-                f"{conn.host}: apply failed ({exc}) and rollback did not complete: "
+                f"{conn.host}: apply failed ({reason}) and rollback did not complete: "
                 + "; ".join(problems)
             ) from exc
         return result
@@ -195,6 +207,11 @@ def _apply_chmod(conn: Connection, planned: PlannedFile) -> None:
     conn.sudo(
         f"chmod {planned.new_mode} {_shell_quote(planned.path)}"
     ).require(f"chmod {planned.path}", conn.host)
+    info = conn.stat_file(planned.path) or {}
+    if info.get("mode") != planned.new_mode:
+        raise VerificationError(
+            conn.host, f"{planned.path} has mode {info.get('mode')} after chmod {planned.new_mode}"
+        )
 
 
 def _apply_remove(conn: Connection, planned: PlannedFile) -> None:
@@ -214,11 +231,19 @@ def _verify_file(conn: Connection, planned: PlannedFile, selinux_active: bool) -
 
     expected = planned.new_sha
     actual = info.get("sha256")
-    if expected and actual and expected != actual:
+    if not actual:
+        raise VerificationError(
+            conn.host, f"{planned.path} could not be hashed, so the write is not confirmed"
+        )
+    if expected != actual:
         raise VerificationError(
             conn.host,
             f"{planned.path} content does not match what was written "
             f"(expected {expected[:12]}, found {actual[:12]})",
+        )
+    if info.get("mode") != oct(planned.mode)[2:]:
+        raise VerificationError(
+            conn.host, f"{planned.path} has mode {info.get('mode')} instead of {planned.mode:o}"
         )
 
     if selinux_active:
@@ -238,7 +263,9 @@ def _enable_scheduler(conn: Connection, plan: Plan, cfg: Config) -> None:
         return
     conn.sudo("systemctl daemon-reload").require("systemctl daemon-reload", conn.host)
     conn.sudo(
-        "systemctl enable --now linux-motd-refresh.timer"
+        # restart as well: a running timer keeps the old interval.
+        "systemctl enable linux-motd-refresh.timer && "
+        "systemctl restart linux-motd-refresh.timer"
     ).require("enable refresh timer", conn.host)
 
     check = conn.sudo("systemctl is-enabled linux-motd-refresh.timer")
@@ -253,25 +280,40 @@ def _enable_scheduler(conn: Connection, plan: Plan, cfg: Config) -> None:
         )
 
 
-def _prime_cache(conn: Connection, cfg: Config) -> None:
-    """Run the refresh once so the first login is not missing cached fields."""
-    conn.sudo(
-        f"{_shell_quote(cfg.install.refresh_path)} >/dev/null 2>&1 || true",
-        timeout=300,
+def _prime_cache(conn: Connection, cfg: Config) -> str:
+    """Run both scripts once: the first login needs the cache, and we need to know
+    that they work. A banner that fails later fails silently.
+
+    Returns what the renderer said on stderr, if anything.
+    """
+    conn.sudo(f"{_shell_quote(cfg.install.refresh_path)} 2>&1 >/dev/null", timeout=300).require(
+        "first refresh", conn.host
     )
+    cache = posixpath.join(cfg.install.cache_dir, "facts.env")
+    if conn.stat_file(cache) is None:
+        raise VerificationError(conn.host, f"the refresh ran and {cache} is missing")
+    rendered = conn.sudo(
+        f"LINUX_MOTD_STATIC=1 {_shell_quote(cfg.install.render_path)} 2>&1 >/dev/null"
+    )
+    detail = (rendered.stdout.strip().splitlines() or [""])[-1]
+    if not rendered.ok:
+        raise VerificationError(
+            conn.host, f"the banner does not render: {detail or f'exit {rendered.rc}'}"
+        )
+    return detail
 
 
 def _rollback(conn: Connection, cfg: Config, manifest) -> List[str]:
     try:
         _restore_generation(conn, cfg, manifest)
         return backup_mod.verify_restore(conn, manifest)
-    except Exception as exc:  # noqa: BLE001
-        return [f"rollback raised: {exc}"]
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+        return [f"rollback raised: {str(exc) or type(exc).__name__}"]
 
 
 def _restore_generation(conn: Connection, cfg: Config, manifest) -> List[str]:
     """Restore files and put the refresh timer back to its state at backup time."""
-    systemd = manifest.scheduler == "systemd"
+    systemd = any(f.path == TIMER_PATH for f in manifest.files)
     had_timer = any(f.path == TIMER_PATH and f.existed for f in manifest.files)
 
     if systemd and not had_timer:
@@ -333,16 +375,15 @@ def remove(conn: Connection, cfg: Config) -> HostResult:
     actions: List[str] = []
     problems: List[str] = []
     if manifest is not None:
-        # Our own files are left to _blind_remove. Version 1.0.0 pruned the
-        # first generation, so the oldest one may hold an earlier installation.
-        ours = set(_own_paths(cfg))
-        manifest.files = [f for f in manifest.files if f.path not in ours]
         actions = backup_mod.restore(conn, cfg.safety.backup_dir, manifest)
         problems = backup_mod.verify_restore(conn, manifest)
     actions += _blind_remove(conn, cfg)
 
-    conn.sudo(f"rm -rf {_shell_quote(cfg.install.conf_dir)}")
-    conn.sudo(f"rm -rf {_shell_quote(cfg.install.cache_dir)}")
+    # Only what we put there, never the directory with everything in it.
+    backup_mod.remove_cache(conn, cfg.install.cache_dir)
+    conn.sudo(f"rmdir {_shell_quote(cfg.install.conf_dir)} 2>/dev/null || true")
+    if not problems:
+        backup_mod.retire(conn, cfg.safety.backup_dir)
 
     result = HostResult(
         host=conn.host,
@@ -355,13 +396,21 @@ def remove(conn: Connection, cfg: Config) -> HostResult:
 
 
 def _baseline(conn: Connection, cfg: Config):
-    """Manifest of the oldest generation, or None when there is none."""
-    generations = [
-        g for g in backup_mod.list_generations(conn, cfg.safety.backup_dir) if g[0].isdigit()
-    ]
-    if not generations:
+    """What to restore on remove, or None when there are no backups.
+
+    Our own files are left to _blind_remove. Version 1.0.0 pruned the first
+    generation, so the oldest one may hold an earlier installation.
+    """
+    manifest = backup_mod.baseline(conn, cfg.safety.backup_dir)
+    if manifest is None:
         return None
-    return backup_mod.read_manifest(conn, cfg.safety.backup_dir, generations[0])
+    ours = set(_own_paths(cfg))
+    manifest.files = [f for f in manifest.files if f.path not in ours]
+    if not cfg.safety.restore_distro_modes_on_remove:
+        left = manifest.distro_script_modes
+        manifest.files = [f for f in manifest.files if f.path not in left]
+        manifest.distro_script_modes = {}
+    return manifest
 
 
 def restore_plan(
@@ -383,13 +432,16 @@ def restore_plan(
     for path in ours:
         preview.files.append(PlannedFile(path=path, action=ACTION_REMOVE))
     for entry in manifest.files if manifest is not None else []:
-        if entry.path in ours:
+        if entry.path in manifest.distro_script_modes:
+            mode = manifest.distro_script_modes[entry.path]
+            preview.files.append(
+                PlannedFile(path=entry.path, action=ACTION_CHMOD, new_mode=mode))
             continue
         preview.files.append(
             PlannedFile(
                 path=entry.path,
                 action=ACTION_MODIFY if entry.existed else ACTION_REMOVE,
-                note=f"restore from {manifest.generation}" if entry.existed else "",
+                note="restore from backup" if entry.existed else "",
             )
         )
     return preview
@@ -403,9 +455,9 @@ def _own_paths(cfg: Config) -> List[str]:
         posixpath.join("/etc/profile.d", cfg.install.profile_name),
         posixpath.join("/etc/motd.d", cfg.install.motd_d_name),
         posixpath.join("/etc/update-motd.d", cfg.install.update_motd_name),
-        "/etc/systemd/system/linux-motd-refresh.service",
-        "/etc/systemd/system/linux-motd-refresh.timer",
-        "/etc/cron.d/linux-motd",
+        SERVICE_PATH,
+        TIMER_PATH,
+        CRON_PATH,
     ]
 
 
@@ -445,14 +497,15 @@ def verify(conn: Connection, plan: Plan, cfg: Config) -> HostResult:
     for planned in plan.files:
         if planned.action == ACTION_CHMOD:
             info = conn.stat_file(planned.path)
-            if info and info.get("executable") == "1":
+            if info and int(info.get("mode") or "0", 8) & 0o111:
                 drifted.append(
                     f"{planned.path} is executable again "
                     "(package upgrade reset the mode); banner will be doubled"
                 )
             continue
         if planned.action != ACTION_UNCHANGED:
-            drifted.append(f"{planned.path}: {planned.action}")
+            why = f" ({planned.note})" if planned.note else ""
+            drifted.append(f"{planned.path}: {planned.action}{why}")
 
     if plan.scheduler == "systemd":
         state = conn.sudo("systemctl is-active linux-motd-refresh.timer").stdout.strip()
@@ -464,7 +517,8 @@ def verify(conn: Connection, plan: Plan, cfg: Config) -> HostResult:
         drifted.append("slow-path cache is missing; cached fields will be blank")
 
     if drifted:
-        result.status = STATUS_CHANGED
+        result.status = STATUS_DRIFTED
+        result.drift = drifted
         result.warnings.extend(drifted)
     return result
 

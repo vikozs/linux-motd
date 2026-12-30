@@ -52,6 +52,8 @@ class Manifest:
     distro_script_modes: Dict[str, str] = field(default_factory=dict)
     created_timer: bool = False
     scheduler: str = ""
+    # Directories this run is about to create, for rollback to take away again.
+    created_dirs: List[str] = field(default_factory=list)
 
     def to_json(self) -> str:
         payload = asdict(self)
@@ -77,6 +79,7 @@ def take_backup(
     require_free_kb: int = 10240,
     distro_script_modes: Optional[Dict[str, str]] = None,
     scheduler: str = "",
+    created_dirs: Optional[List[str]] = None,
 ) -> Manifest:
     """Copy every listed path into a fresh generation directory and write the manifest.
 
@@ -103,10 +106,13 @@ def take_backup(
         selinux=selinux,
         distro_script_modes=dict(distro_script_modes or {}),
         scheduler=scheduler,
+        created_dirs=list(created_dirs or []),
     )
 
-    conn.sudo(f"mkdir -p {_shell_quote(gen_dir)} && chmod 0700 {_shell_quote(gen_dir)}") \
-        .require("create backup directory", conn.host)
+    # The last level without -p: two runs must never share a generation.
+    conn.sudo(
+        f"umask 077 && mkdir -p {_shell_quote(backup_dir)} && mkdir {_shell_quote(gen_dir)}"
+    ).require("create backup directory", conn.host)
 
     for path in paths:
         info = conn.stat_file(path)
@@ -159,14 +165,66 @@ def read_manifest(conn: Connection, backup_dir: str, generation: str) -> Manifes
     if not raw:
         raise HostError(conn.host, f"no manifest in backup generation {generation}")
     try:
-        return Manifest.from_json(raw)
+        manifest = Manifest.from_json(raw)
     except (ValueError, TypeError) as exc:
         raise HostError(conn.host, f"corrupt manifest in {generation}: {exc}") from exc
+    manifest.generation = generation  # it may have been renamed by retire()
+    return manifest
 
 
 def latest_generation(conn: Connection, backup_dir: str) -> Optional[str]:
-    generations = [g for g in list_generations(conn, backup_dir) if g[0].isdigit()]
+    generations = active_generations(conn, backup_dir)
     return generations[-1] if generations else None
+
+
+def active_generations(conn: Connection, backup_dir: str) -> List[str]:
+    """Generations of the current installation, oldest first."""
+    return [g for g in list_generations(conn, backup_dir) if g[0].isdigit()]
+
+
+def baseline(conn: Connection, backup_dir: str) -> Optional[Manifest]:
+    """The state before linux-motd, or None when there are no backups.
+
+    A later push can touch a path the first one did not, so this takes the oldest
+    record of every path over all generations. `backup` is relative to backup_dir.
+    """
+    generations = active_generations(conn, backup_dir)
+    if not generations:
+        return None
+    merged: Optional[Manifest] = None
+    seen = set()
+    for generation in generations:
+        manifest = read_manifest(conn, backup_dir, generation)
+        for entry in manifest.files:
+            entry.backup = posixpath.join(
+                generation, entry.backup or entry.path.lstrip("/"))
+        if merged is None:
+            merged = manifest
+            merged.generation = ""
+            seen = {entry.path for entry in manifest.files}
+            continue
+        for entry in manifest.files:
+            if entry.path not in seen:
+                seen.add(entry.path)
+                merged.files.append(entry)
+        merged.distro_script_modes = {
+            **manifest.distro_script_modes, **merged.distro_script_modes}
+        merged.created_dirs += [
+            d for d in manifest.created_dirs if d not in merged.created_dirs]
+    return merged
+
+
+def retire(conn: Connection, backup_dir: str) -> None:
+    """Set the generations of a removed installation aside.
+
+    The next installation starts with its own baseline. The files stay, and
+    `rollback --generation removed-...` can still reach them.
+    """
+    for generation in active_generations(conn, backup_dir):
+        source = posixpath.join(backup_dir, generation)
+        target = posixpath.join(backup_dir, f"removed-{generation}")
+        conn.sudo(f"mv {_shell_quote(source)} {_shell_quote(target)}").require(
+            f"set {generation} aside", conn.host)
 
 
 def restore(conn: Connection, backup_dir: str, manifest: Manifest) -> List[str]:
@@ -181,6 +239,8 @@ def restore(conn: Connection, backup_dir: str, manifest: Manifest) -> List[str]:
 
     for entry in manifest.files:
         quoted = _shell_quote(entry.path)
+        if entry.path in manifest.distro_script_modes:
+            continue  # only the mode was changed; a package may have updated the rest
         if not entry.existed:
             conn.sudo(f"rm -f {quoted}").require(f"remove {entry.path}", conn.host)
             actions.append(f"removed {entry.path}")
@@ -196,9 +256,10 @@ def restore(conn: Connection, backup_dir: str, manifest: Manifest) -> List[str]:
         if entry.mode:
             # Never through a symlink: the link itself has no mode to restore,
             # and the target is not ours. Disabled scripts are handled below.
-            conn.sudo(f"[ -L {quoted} ] || chmod {entry.mode} {quoted}")
+            conn.sudo(f"[ -L {quoted} ] || chmod {_shell_quote(entry.mode)} {quoted}").require(
+                f"restore the mode of {entry.path}", conn.host)
         if entry.owner:
-            conn.sudo(f"chown -h {entry.owner} {quoted}")
+            conn.sudo(f"chown -h {_shell_quote(entry.owner)} {quoted}")
         if manifest.selinux != "disabled":
             conn.sudo(f"command -v restorecon >/dev/null 2>&1 && restorecon -F {quoted} || true")
         actions.append(f"restored {entry.path}")
@@ -212,16 +273,30 @@ def restore(conn: Connection, backup_dir: str, manifest: Manifest) -> List[str]:
             # Manifests from 1.0.0 hold the link's own mode here, not the
             # script's. A world-writable script that root runs is never right.
             mode = "755"
-        conn.sudo(f"chmod {mode} {quoted} 2>/dev/null || true")
+        conn.sudo(f"[ ! -e {quoted} ] || chmod {_shell_quote(mode)} {quoted}").require(
+            f"restore the mode of {path}", conn.host)
         actions.append(f"restored mode {mode} on {path}")
 
+    for directory in manifest.created_dirs:
+        remove_cache(conn, directory)
+
     return actions
+
+
+def remove_cache(conn: Connection, directory: str) -> None:
+    """Delete our cache files, and the directory if nothing else is in it."""
+    quoted = _shell_quote(directory)
+    conn.sudo(
+        f"rm -f {quoted}/facts.env {quoted}/facts.env.tmp.* ; rmdir {quoted} 2>/dev/null || true"
+    )
 
 
 def verify_restore(conn: Connection, manifest: Manifest) -> List[str]:
     """Confirm the rollback actually landed. Returns a list of problems."""
     problems: List[str] = []
     for entry in manifest.files:
+        if entry.path in manifest.distro_script_modes:
+            continue
         info = conn.stat_file(entry.path)
         if not entry.existed:
             if info is not None:
@@ -239,28 +314,36 @@ def prune(conn: Connection, backup_dir: str, keep: int) -> List[str]:
     """Drop old generations, oldest first.
 
     The first generation is the state before linux-motd touched the host and is
-    what `remove` restores, so it always stays, together with the latest one.
+    what `remove` restores, so it always stays, together with the latest one and any
+    that was the first to touch some file.
 
     Only ever called after a successful run. A failed run leaves every backup
     in place.
     """
     keep = max(keep, 2)
-    generations = [g for g in list_generations(conn, backup_dir) if g[0].isdigit()]
+    generations = active_generations(conn, backup_dir)
     if len(generations) <= keep:
         return []
-    doomed = generations[1 : len(generations) - keep + 1]
+    seen = {f.path for f in read_manifest(conn, backup_dir, generations[0]).files}
+    doomed = []
+    for generation in generations[1 : len(generations) - keep + 1]:
+        paths = {f.path for f in read_manifest(conn, backup_dir, generation).files}
+        if paths - seen:
+            seen |= paths  # the only record of what these files were before us
+        else:
+            doomed.append(generation)
     for generation in doomed:
         conn.sudo(f"rm -rf {_shell_quote(posixpath.join(backup_dir, generation))}")
     return doomed
 
 
 def _free_kb(conn: Connection, path: str) -> Optional[int]:
-    probe = posixpath.dirname(path.rstrip("/")) or "/"
+    """Free space where path is, or will be once it is created."""
     result = conn.sudo(
-        f"df -P {_shell_quote(probe)} 2>/dev/null | awk 'NR==2{{print $4}}'"
+        f"d={_shell_quote(path)}; while [ ! -d \"$d\" ]; do d=$(dirname \"$d\"); done; "
+        "df -P \"$d\" 2>/dev/null | awk 'NR==2{print $4}'"
     )
-    value = result.stdout.strip()
     try:
-        return int(value)
+        return int(result.stdout.strip())
     except ValueError:
         return None

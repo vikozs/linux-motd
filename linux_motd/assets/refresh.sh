@@ -14,6 +14,9 @@ set -u
 LC_ALL=C
 LANG=C
 export LC_ALL LANG
+# Cron and systemd may leave out sbin, where ip and restorecon live.
+PATH="${PATH:+$PATH:}/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
 
 CACHE_DIR='@CACHE_DIR@'
 CACHE_FILE="$CACHE_DIR/facts.env"
@@ -22,10 +25,12 @@ RENDER_PATH='@RENDER_PATH@'
 STATIC_TARGET='@STATIC_TARGET@'
 AUDIT_RESULT='@AUDIT_RESULT@'
 HARDEN_RESULT='@HARDEN_RESULT@'
+EXTRA_MOUNTS='@EXTRA_MOUNTS@'
 
 umask 022
 [ -d "$CACHE_DIR" ] || mkdir -p "$CACHE_DIR" || exit 1
 
+# An empty value means "not known". A failed query must never look like zero.
 PKG_UPDATES=""
 PKG_SECURITY=""
 PKG_REBOOT=0
@@ -68,22 +73,17 @@ case "$family" in
         if command -v dnf >/dev/null 2>&1; then
             out=$(dnf -q --cacheonly check-update 2>/dev/null)
             rc=$?
-            if [ "$rc" -eq 100 ]; then
-                PKG_UPDATES=$(printf '%s\n' "$out" \
-                    | awk 'NF==3 && $1 !~ /^(Obsoleting|Last|Security)/ {n++} END{print n+0}')
-            elif [ "$rc" -eq 0 ]; then
-                PKG_UPDATES=0
+            # The packages below "Obsoleting Packages" are not updates.
+            [ "$rc" -eq 100 ] && PKG_UPDATES=$(printf '%s\n' "$out" \
+                | awk '/^Obsoleting/{exit} NF==3 && $1 !~ /^(Last|Security)/{n++} END{print n+0}')
+            [ "$rc" -eq 0 ] && PKG_UPDATES=0
+            if out=$(dnf -q --cacheonly updateinfo list --security 2>/dev/null); then
+                PKG_SECURITY=$(printf '%s\n' "$out" | grep -c .)
             fi
-            sec=$(dnf -q --cacheonly updateinfo list --security 2>/dev/null \
-                | grep -c . 2>/dev/null)
-            case "$sec" in
-                ''|*[!0-9]*) PKG_SECURITY="" ;;
-                *) PKG_SECURITY=$sec ;;
-            esac
         elif command -v yum >/dev/null 2>&1; then
             out=$(yum -q -C check-update 2>/dev/null)
             rc=$?
-            [ "$rc" -eq 100 ] && PKG_UPDATES=$(printf '%s\n' "$out" | awk 'NF==3{n++} END{print n+0}')
+            [ "$rc" -eq 100 ] && PKG_UPDATES=$(printf '%s\n' "$out" | awk '/^Obsoleting/{exit} NF==3{n++} END{print n+0}')
             [ "$rc" -eq 0 ] && PKG_UPDATES=0
         fi
         # needs-restarting -r signals by exit code: 1 means a reboot is needed.
@@ -94,19 +94,22 @@ case "$family" in
         ;;
     debian)
         if command -v apt-get >/dev/null 2>&1; then
-            out=$(apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null)
-            PKG_UPDATES=$(printf '%s\n' "$out" | grep -c '^Inst ' 2>/dev/null)
-            PKG_SECURITY=$(printf '%s\n' "$out" | grep '^Inst ' \
-                | grep -ci 'security' 2>/dev/null)
+            if out=$(apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null); then
+                PKG_UPDATES=$(printf '%s\n' "$out" | grep -c '^Inst ')
+                PKG_SECURITY=$(printf '%s\n' "$out" | grep '^Inst ' | grep -ci 'security')
+            fi
         fi
         [ -f /var/run/reboot-required ] && PKG_REBOOT=1
         ;;
     suse)
         if command -v zypper >/dev/null 2>&1; then
-            PKG_UPDATES=$(zypper --non-interactive --quiet list-updates 2>/dev/null \
-                | grep -c '^v ' 2>/dev/null)
-            PKG_SECURITY=$(zypper --non-interactive --quiet list-patches \
-                --category security 2>/dev/null | grep -c 'security' 2>/dev/null)
+            if out=$(zypper --non-interactive --quiet list-updates 2>/dev/null); then
+                PKG_UPDATES=$(printf '%s\n' "$out" | grep -c '^v ')
+            fi
+            if out=$(zypper --non-interactive --quiet list-patches \
+                    --category security 2>/dev/null); then
+                PKG_SECURITY=$(printf '%s\n' "$out" | grep -c 'security')
+            fi
         fi
         [ -f /var/run/reboot-needed ] && PKG_REBOOT=1
         ;;
@@ -124,22 +127,53 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
+# Extra mounts
+# ---------------------------------------------------------------------------
+# A network mount whose server is gone blocks df for good. Here that costs a few
+# seconds in the background; the renderer takes network mounts only from the cache.
+_df() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -s KILL 10 df -P "$1" 2>/dev/null
+    else
+        df -P "$1" 2>/dev/null
+    fi
+}
+MOUNTS=""
+for m in $EXTRA_MOUNTS; do
+    row=$(_df "$m" | awk 'NR==2 {sub(/%/, "", $5); print $3 "|" $2 "|" $5}')
+    [ -n "$row" ] && MOUNTS="${MOUNTS}LM_DISK_MOUNT=$m|$row
+"
+done
+
+# ---------------------------------------------------------------------------
 # linux-audit and linux-harden integration
 # ---------------------------------------------------------------------------
+# The first value of a key, wherever the JSON puts its line breaks.
+json_value() {
+    awk -v key="$1" '
+        { text = text $0 " " }
+        END {
+            if (!match(text, "\"" key "\"[ \t]*:[ \t]*(\"[^\"]*\"|[0-9]+)")) exit
+            value = substr(text, RSTART + length(key) + 2, RLENGTH - length(key) - 2)
+            sub(/^[ \t]*:[ \t]*/, "", value)
+            gsub(/"/, "", value)
+            print value
+        }' "$2" 2>/dev/null | tr -d '[:cntrl:]'
+}
+number() { case "$1" in ''|*[!0-9]*) ;; *) printf '%s' "$1" ;; esac; }
+
 AUDIT_LAST=""; AUDIT_PASS=""; AUDIT_FAIL=""; AUDIT_PROFILE=""
 if [ -r "$AUDIT_RESULT" ]; then
     AUDIT_LAST=$(stat -c '%Y' "$AUDIT_RESULT" 2>/dev/null)
-    AUDIT_PASS=$(awk -F'[:,]' '/"pass"/{gsub(/[^0-9]/,"",$2); print $2; exit}' \
-        "$AUDIT_RESULT" 2>/dev/null)
-    AUDIT_FAIL=$(awk -F'[:,]' '/"fail"/{gsub(/[^0-9]/,"",$2); print $2; exit}' \
-        "$AUDIT_RESULT" 2>/dev/null)
-    AUDIT_PROFILE=$(awk -F'"' '/"profile"/{print $4; exit}' "$AUDIT_RESULT" 2>/dev/null)
+    AUDIT_PASS=$(number "$(json_value pass "$AUDIT_RESULT")")
+    AUDIT_FAIL=$(number "$(json_value fail "$AUDIT_RESULT")")
+    AUDIT_PROFILE=$(json_value profile "$AUDIT_RESULT")
 fi
 
 HARDEN_LAST=""; HARDEN_PROFILE=""
 if [ -r "$HARDEN_RESULT" ]; then
     HARDEN_LAST=$(stat -c '%Y' "$HARDEN_RESULT" 2>/dev/null)
-    HARDEN_PROFILE=$(awk -F'"' '/"profile"/{print $4; exit}' "$HARDEN_RESULT" 2>/dev/null)
+    HARDEN_PROFILE=$(json_value profile "$HARDEN_RESULT")
 fi
 
 # ---------------------------------------------------------------------------
@@ -164,6 +198,7 @@ tmp="$CACHE_FILE.tmp.$$"
     [ -n "$AUDIT_PROFILE" ] && printf "LM_AUDIT_PROFILE='%s'\n" "$AUDIT_PROFILE"
     [ -n "$HARDEN_LAST" ] && printf 'LM_HARDEN_LAST=%s\n' "$HARDEN_LAST"
     [ -n "$HARDEN_PROFILE" ] && printf "LM_HARDEN_PROFILE='%s'\n" "$HARDEN_PROFILE"
+    printf '%s' "$MOUNTS"
 } > "$tmp" 2>/dev/null || exit 1
 
 chmod 0644 "$tmp" 2>/dev/null || true
@@ -172,11 +207,15 @@ mv -f "$tmp" "$CACHE_FILE" || { rm -f "$tmp"; exit 1; }
 # ---------------------------------------------------------------------------
 # Static render, for the pam hook
 # ---------------------------------------------------------------------------
-if [ -n "$STATIC_TARGET" ] && [ -x "$RENDER_PATH" ]; then
-    stmp="$STATIC_TARGET.tmp.$$"
+if [ -n "$STATIC_TARGET" ]; then
+    # Not inside motd.d: pam shows every file it finds there, a half-written one too.
+    dir=${STATIC_TARGET%/*}
+    case "$dir" in */motd.d) dir=${dir%/*} ;; esac
+    stmp="$dir/.linux-motd.tmp.$$"
+    trap 'rm -f "$stmp"' EXIT
     if LINUX_MOTD_STATIC=1 "$RENDER_PATH" > "$stmp" 2>/dev/null; then
         chmod 0644 "$stmp" 2>/dev/null || true
-        mv -f "$stmp" "$STATIC_TARGET" || rm -f "$stmp"
+        mv -f "$stmp" "$STATIC_TARGET" || exit 1
         # A file moved into place inherits the wrong SELinux context and pam
         # will silently ignore it. Relabel, every time.
         if command -v getenforce >/dev/null 2>&1 \
@@ -185,7 +224,8 @@ if [ -n "$STATIC_TARGET" ] && [ -x "$RENDER_PATH" ]; then
                 && restorecon -F "$STATIC_TARGET" 2>/dev/null || true
         fi
     else
-        rm -f "$stmp"
+        echo "linux-motd: the banner does not render, the old one stays" >&2
+        exit 1
     fi
 fi
 

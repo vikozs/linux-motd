@@ -4,6 +4,71 @@ All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-30
+
+### Changed
+
+- `verify` exits with `1` when it finds a difference and says which one. A wrong file mode or
+  owner is a difference too, and a push repairs it and starts a stopped timer.
+- Inventory, configuration and templates are checked for every selected host before the first
+  connection. Unknown keys and wrong types in the `motd` block are errors. Paths, mount points,
+  thresholds and names must be plain, because they end up in scripts that root runs.
+- `install.cache_dir`, `conf_dir`, the script paths and `safety.backup_dir` may not be shared
+  system directories or lie in a temporary place.
+- Settings that never had an effect are refused when they ask for something:
+  `sudo.prompt_pattern`, `issue.manage_sshd_banner`, `render.width`, `render.utf8`,
+  `thresholds.cache_stale_hours` and the `report` section. Values from the old example file are
+  still accepted. `sudo.method`, `ssh.timeout`, `ssh.connect_retries`, `issue.manage_mode` and
+  `safety.restore_distro_modes_on_remove` now work.
+- The markers in `/etc/issue` no longer name the tool, because they are visible before login.
+  Blocks of earlier versions are recognised and replaced.
+- `remove` sets its backups aside as `removed-...`, so a later installation starts with its own
+  baseline.
+- `plan` prints the diffs of existing files. With `-v` it prints new files as well.
+- The templates moved into the package (`linux_motd/assets/`) and are used when the current
+  directory has none.
+- Cron runs at even intervals only. Others, such as 45 minutes, are refused.
+
+### Fixed
+
+- Only the inventory `vars` that the template uses are written to the host.
+- `accept-new` remembers the key, so a changed one is refused. Entries and comments in
+  `known_hosts` are kept.
+- Staged scripts live in a directory that is private from the moment it exists.
+- Control characters from a host are shown as text in the terminal, and no longer stop the xlsx
+  report. Reports are private before the first byte is written.
+- `remove` deletes only its own files from the cache directory, covers files that only a later push
+  touched, and keeps package updates of the distro scripts it had disabled.
+- `rollback` and `remove` work with a broken or missing template, and `rollback` leaves no cache
+  behind.
+- Ctrl-C during a push restores the host.
+- A failing refresh or renderer fails the push. It used to be reported as success with an empty
+  banner.
+- `--adopt` asks for every file on every host, as documented.
+- `--ask-ssh-pass` applies to all selected hosts, `--timeout` to the connection, and
+  `render.color` is no longer overridden by the default of `--color`.
+- Text outside the markers in `/etc/issue` keeps its bytes in any encoding. Mode and owner stay as
+  they are.
+- `/etc/issue.net` no longer shows doubled backslashes, and its distro default is recognised.
+- A failed package query is no longer shown as zero updates. Obsoleted packages are not counted.
+- Network mounts are not touched at login.
+- `/home` in `extra_mounts` shows its real numbers in the static banner.
+- Changing the scheduler removes the files of the other one. Leaving the `/etc/motd` mode gives
+  that file its earlier content back.
+- The delay in the cron file works in every shell and is different per host.
+- Update scripts that only their owner may execute are disabled as well, and keep their other mode
+  bits.
+- Half-written banners are never visible in `/etc/motd.d`.
+- Templates: a line of dashes, an empty `if` branch, a directive after an expression and `warn` on
+  an ordinary field inside a loop.
+- `linux-audit` results are read from JSON in any layout.
+- Distributions are recognised by whole names, and cloud-init and Salt are reported.
+
+### Added
+
+- `examples/inventory.yaml`.
+- Tests with a real `scp`, `sftp` and `rsync`, with an SSH server, and of the refresh script.
+
 ## [1.1.0] - 2026-12-30
 
 ### Changed

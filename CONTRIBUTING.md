@@ -9,7 +9,7 @@ large change saves us both time.
 git clone https://github.com/vikozs/linux-motd.git
 cd linux-motd
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"
+pip install https://github.com/vikozs/linux-fleet-common/archive/refs/heads/main.tar.gz -e ".[dev]"
 pytest
 ruff check .
 ```

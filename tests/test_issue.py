@@ -62,7 +62,8 @@ def test_content_outside_sentinels_survives_byte_for_byte():
 
 @pytest.mark.parametrize(
     "default",
-    ["", "\n", "\\S\n", "Kernel \\r on an \\m\n", "Ubuntu 22.04.3 LTS \\n \\l\n"],
+    ["", "\n", "\\S\n", "Kernel \\r on an \\m\n", "Ubuntu 22.04.3 LTS \\n \\l\n",
+     "Ubuntu 22.04.3 LTS\n", "Debian GNU/Linux 12\n", "Debian GNU/Linux trixie/sid\n"],
 )
 def test_distro_defaults_are_replaced_without_adoption(default):
     content, adopt = compose(default, "banner\n", begin=BEGIN, end=END)
@@ -75,6 +76,21 @@ def test_hand_written_content_requires_adoption():
     content, adopt = compose(existing, "banner\n", begin=BEGIN, end=END)
     assert adopt is True
     assert content == existing  # untouched until adoption is approved
+
+
+def test_a_text_that_starts_like_a_default_is_hand_written():
+    assert not is_default_issue("Ubuntu servers of the finance team\n")
+
+
+def test_blocks_of_older_versions_are_recognised():
+    old = "top\n# BEGIN linux-motd managed block\nold\n# END linux-motd managed block\nend\n"
+    content, adopt = compose(old, "new\n", begin="# BEGIN x", end="# END x")
+    assert (content, adopt) == ("top\n# BEGIN x\nnew\n# END x\nend\n", False)
+
+
+def test_template_may_not_contain_a_sentinel():
+    with pytest.raises(TemplateError):
+        compose(None, f"a\n{END}\nb\n", begin=BEGIN, end=END)
 
 
 def test_adoption_preserves_the_original_below_the_block():

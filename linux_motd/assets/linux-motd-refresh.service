@@ -13,5 +13,6 @@ IOSchedulingClass=idle
 TimeoutStartSec=300
 MemoryMax=256M
 PrivateTmp=yes
-ProtectHome=yes
+# Not "yes": that hides /home, and the banner may show how full it is.
+ProtectHome=read-only
 NoNewPrivileges=yes

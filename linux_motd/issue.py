@@ -31,8 +31,17 @@ DEFAULT_ISSUE_PATTERNS = (
     re.compile(r"^\s*Kernel \\r on an \\m\s*$"),
     re.compile(r"^\s*Debian GNU/Linux .* \\n \\l\s*$"),
     re.compile(r"^\s*Ubuntu .* \\n \\l\s*$"),
+    # issue.net has no \n \l. The rest is matched closely: "Ubuntu servers of the
+    # finance team" is something a person wrote.
+    re.compile(r"^\s*Debian GNU/Linux [a-z0-9./]+\s*$"),
+    re.compile(r"^\s*Ubuntu \d+\.\d+(\.\d+)?( LTS)?\s*$"),
     re.compile(r"^\s*\\S\s*Kernel \\r on an \\m\s*$"),
 )
+
+
+# The markers of 1.0 and 1.1. A file that still has them is ours, and a push
+# replaces them with the configured ones.
+OLD_SENTINELS = ("# BEGIN linux-motd managed block", "# END linux-motd managed block")
 
 
 @dataclass
@@ -103,6 +112,8 @@ def compose(
     file has hand-written content and no sentinels, which requires its own
     approval before we overwrite it.
     """
+    if begin in rendered or end in rendered:
+        raise TemplateError("the issue template contains a sentinel line of its own")
     body = rendered if rendered.endswith("\n") else rendered + "\n"
     block = f"{begin}\n{body}{end}\n"
 
@@ -110,6 +121,8 @@ def compose(
         return block, False
 
     split = split_managed(existing, begin, end)
+    if not split.is_managed:
+        split = split_managed(existing, *OLD_SENTINELS)
 
     if split.is_managed:
         return split.before + block + split.after, False
@@ -136,6 +149,11 @@ def escape_backslashes(text: str) -> str:
     disclosure bug. Escape by default.
     """
     return text.replace("\\", "\\\\")
+
+
+def read_by_getty(path: str) -> bool:
+    """Whether getty shows this file and expands its backslash sequences."""
+    return path == "/etc/issue" or path.startswith("/etc/issue.d/")
 
 
 def missing_phrases(rendered: str, required: List[str]) -> List[str]:

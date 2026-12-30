@@ -127,7 +127,21 @@ def test_unknown_distro_warns_and_falls_back():
 
 
 def test_malformed_free_space_does_not_crash():
-    assert parse_detect("free_kb_var=notanumber\n").free_kb_var == 0
+    assert parse_detect("free_kb_var=notanumber\n").free_kb_var is None
+
+
+def test_full_var_is_not_unknown():
+    assert parse_detect("free_kb_var=0\n").free_kb_var == 0
+
+
+def test_family_compares_whole_words():
+    assert parse_detect("distro_id=solus\n").family == "unknown"
+    assert parse_detect("distro_id=opensuse-leap\nid_like=suse opensuse\n").family == "suse"
+    assert parse_detect("distro_id=ol\nid_like=fedora\n").family == "rhel"
+
+
+def test_installed_cloud_init_is_mentioned():
+    assert any("cloud-init" in w for w in parse_detect("manager=cloud-init\n").warnings)
 
 
 # ---------------------------------------------------------------------------

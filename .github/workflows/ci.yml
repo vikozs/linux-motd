@@ -22,6 +22,8 @@ jobs:
         python-version: ["3.9", "3.10", "3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -36,6 +38,7 @@ jobs:
         run: ruff check .
 
       - name: Test
+        if: ${{ !cancelled() }}  # a lint finding must not hide a failing test
         run: pytest -v
 
   shellcheck:
@@ -44,6 +47,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: Check assets
@@ -62,6 +67,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -70,7 +77,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install "$FLEET_COMMON" -e ".[dev]"
       - name: Run the shell suite under dash
-        run: pytest tests/test_render_shell.py -v
+        run: pytest tests/test_render_shell.py tests/test_refresh.py -v
         env:
           LINUX_MOTD_TEST_SHELL: /bin/dash
 
@@ -89,16 +96,20 @@ jobs:
       image: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
           if command -v dnf >/dev/null; then
             # EL 8 ships Python 3.6; the control node needs 3.9.
             py=python3; grep -q '^VERSION_ID="8' /etc/os-release && py=python39
-            dnf install -y $py $py-pip openssh-clients procps-ng >/dev/null
+            dnf install -y $py $py-pip openssh-clients openssh-server rsync \
+              procps-ng >/dev/null
           else
             apt-get update >/dev/null
-            apt-get install -y python3 python3-venv openssh-client procps >/dev/null
+            apt-get install -y python3 python3-venv openssh-client openssh-server \
+              rsync procps >/dev/null
           fi
 
       - name: Install package
@@ -113,13 +124,13 @@ jobs:
           /tmp/venv/bin/python3 - <<'PY'
           from linux_motd.template import parse, compile_shell
           from linux_motd.planner import load_asset
-          src = open("motd.tmpl").read()
+          src = load_asset("motd.tmpl")
           prelude = load_asset("render_prelude.sh")
           repl = {
               "VERSION": "ci", "BUILD_STAMP": "ci", "TEMPLATE_ORIGIN": "motd.tmpl",
               "CACHE_DIR": "/var/cache/linux-motd", "CACHE_VERSION": "1",
               "STALE_AFTER": "7200", "COLOR": "never", "MARKERS": "1",
-              "WIDTH": "80", "EXTRA_MOUNTS": "", "MAX_RENDER_MS": "0",
+              "EXTRA_MOUNTS": "", "MAX_RENDER_MS": "0",
               "THRESHOLDS": "LM_TH_disk_pct='85'\nLM_TH_mem_pct='90'\nLM_TH_load_per_core='1.5'\nLM_TH_updates_warn='1'\nLM_TH_security_updates_warn='1'",
               "META": "LM_META_ENVIRONMENT='CI'\nLM_META_OWNER_TEAM='CI'\nLM_META_SUPPORT_CONTACT='ci@example.com'\nLM_META_CLASSIFICATION='TEST'\nLM_META_TICKET_URL=''\nLM_META_CHANGE_FREEZE=''",
           }
@@ -131,6 +142,11 @@ jobs:
           echo "-- with LINUX_MOTD_STATIC=1 (no tty in CI) --"
           LINUX_MOTD_STATIC=1 sh /tmp/render.sh
           test -n "$(LINUX_MOTD_STATIC=1 sh /tmp/render.sh)" || exit 1
+
+      - name: Real scp, sftp and rsync with the hook in place
+        run: /tmp/venv/bin/python3 -m pytest tests/test_transfers.py -v
+        env:
+          LINUX_MOTD_REQUIRE_SSHD: "1"
 
       - name: Renderer must be silent without a tty
         run: |

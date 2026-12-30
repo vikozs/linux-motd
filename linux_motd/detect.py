@@ -28,6 +28,7 @@ FOREIGN_MARKERS = (
     "ansible_managed",
     "Chef",
     "SaltStack",
+    "managed by Salt",
     "Salt Managed",
 )
 
@@ -52,7 +53,7 @@ class HostFacts:
     sshd_banner: Optional[str] = None
     sshd_banner_file: Optional[str] = None
     foreign_managed: List[str] = field(default_factory=list)
-    free_kb_var: int = 0
+    free_kb_var: Optional[int] = None  # None when df gave no answer
     shell_is_bash: bool = True
     warnings: List[str] = field(default_factory=list)
 
@@ -139,9 +140,6 @@ if [ -d /etc/update-motd.d ]; then
   # stat -L: chmod follows a symlink, so the mode that matters is the target's.
   for s in /etc/update-motd.d/*; do
     [ -e "$s" ] || continue
-    case "$(basename "$s")" in
-      99-linux-motd) continue ;;
-    esac
     emit distro_script "$(basename "$s"):$(stat -L -c '%a' "$s" 2>/dev/null || echo '')"
   done
 fi
@@ -162,13 +160,13 @@ fi
 # -- foreign management markers ----------------------------------------------
 for f in /etc/motd /etc/issue /etc/issue.net; do
   [ -r "$f" ] || continue
-  for marker in cloud-init Puppet 'Ansible managed' Chef SaltStack; do
-    if grep -qi "$marker" "$f" 2>/dev/null; then
+  for marker in @MARKERS@; do
+    if grep -qiF "$marker" "$f" 2>/dev/null; then
       emit foreign "$f:$marker"
     fi
   done
 done
-[ -e /etc/cloud/cloud.cfg ] && emit foreign "cloud-init:present"
+[ -e /etc/cloud/cloud.cfg ] && emit manager cloud-init
 
 # -- sshd Banner: report the file that actually sets it -----------------------
 # Include ordering means a drop-in can win over the main config. Ask sshd.
@@ -190,7 +188,7 @@ command -v needs-restarting >/dev/null 2>&1 && emit needs_restarting 1
 
 # -- space in /var (backups land there) --------------------------------------
 emit free_kb_var "$(df -P /var 2>/dev/null | awk 'NR==2{print $4}')"
-"""
+""".replace("@MARKERS@", " ".join(f"'{marker}'" for marker in FOREIGN_MARKERS))
 
 
 def detect(conn: Connection) -> HostFacts:
@@ -238,10 +236,15 @@ def parse_detect(raw: str) -> HostFacts:
         elif key == "update_motd_dir":
             facts.update_motd_dir = value == "1"
         elif key == "distro_script":
-            name, _, mode = value.partition(":")
+            name, _, mode = value.rpartition(":")
             facts.distro_motd_scripts[f"/etc/update-motd.d/{name}"] = mode
         elif key == "foreign":
             facts.foreign_managed.append(value)
+        elif key == "manager":
+            facts.warnings.append(
+                f"{value} is installed on this host. Check that it does not manage the "
+                "login banner as well."
+            )
         elif key == "sshd_banner":
             facts.sshd_banner = value
         elif key == "sshd_banner_file":
@@ -254,7 +257,7 @@ def parse_detect(raw: str) -> HostFacts:
             try:
                 facts.free_kb_var = int(value)
             except ValueError:
-                facts.free_kb_var = 0
+                facts.free_kb_var = None
 
     facts.family = _family(facts.distro_id, id_like)
 
@@ -263,8 +266,6 @@ def parse_detect(raw: str) -> HostFacts:
             f"unrecognised distribution {facts.distro_id!r}; "
             "falling back to the profile.d hook"
         )
-    if facts.selinux != "disabled" and facts.family == "rhel":
-        pass  # handled by restorecon on every write
     if facts.update_motd_dir and facts.distro_motd_scripts:
         facts.warnings.append(
             f"{len(facts.distro_motd_scripts)} distro update-motd.d script(s) present; "
@@ -274,19 +275,16 @@ def parse_detect(raw: str) -> HostFacts:
 
 
 def _family(distro_id: str, id_like: str) -> str:
-    haystack = f"{distro_id} {id_like}".lower()
-    rhel_ids = ("rhel", "centos", "rocky", "almalinux", "fedora", "ol", "oracle")
-    debian_ids = ("debian", "ubuntu", "raspbian", "linuxmint", "pop")
-    suse_ids = ("sles", "opensuse", "suse")
-    for token in rhel_ids:
-        if token in haystack:
-            return "rhel"
-    for token in debian_ids:
-        if token in haystack:
-            return "debian"
-    for token in suse_ids:
-        if token in haystack:
-            return "suse"
+    # Whole words: "solus" contains "ol", and is not Oracle Linux.
+    names = f"{distro_id} {id_like}".lower().split()
+    families = {
+        "rhel": {"rhel", "centos", "rocky", "almalinux", "fedora", "ol", "oracle"},
+        "debian": {"debian", "ubuntu", "raspbian", "linuxmint", "pop"},
+        "suse": {"sles", "sled", "opensuse", "suse"},
+    }
+    for family, known in families.items():
+        if any(n in known or (family == "suse" and n.startswith("opensuse-")) for n in names):
+            return family
     return "unknown"
 
 
