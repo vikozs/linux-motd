@@ -66,7 +66,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
-- `examples/inventory.yaml`.
+- `examples/inventory.example.yaml`.
 - Tests with a real `scp`, `sftp` and `rsync`, with an SSH server, and of the refresh script.
 
 ## [1.1.0] - 2026-12-30

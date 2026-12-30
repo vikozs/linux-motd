@@ -1,0 +1,31 @@
+# linux-motd example inventory, shared with the other linux-fleet tools.
+# A host value wins over its group, a group value over the defaults.
+
+version: 1
+
+defaults:
+  user: svc-fleet
+  auth: key                    # key | agent | password
+  sudo: true
+  vars:                        # {{ meta.support_contact }} and so on
+    support_contact: "ops@example.com"
+    classification: INTERNAL
+
+groups:
+  prod-web:
+    vars:
+      environment: PRODUCTION
+      owner_team: Platform
+    motd:                      # only hook and fields
+      hook: auto
+      fields:
+        extra_mounts: [/var, /srv/www]
+        thresholds: {disk_pct: 80}
+    hosts:
+      - web01.example.com
+      - host: web02.example.com
+        port: 2222
+
+hosts:
+  - host: legacy01.example.com
+    vars: {environment: LAB}

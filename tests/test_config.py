@@ -178,6 +178,6 @@ def test_example_inventory_is_valid():
     from linux_motd.planner import check_host, load_asset
     from linux_motd.template import parse
 
-    path = Path(__file__).parent.parent / "examples" / "inventory.yaml"
+    path = Path(__file__).parent.parent / "examples" / "inventory.example.yaml"
     for host in load_inventory(str(path)):
         check_host(host, cfg(), parse(load_asset("motd.tmpl")), parse(load_asset("issue.tmpl")))
