@@ -12,9 +12,9 @@ import textwrap
 import pytest
 
 from linux_motd.planner import load_asset
-from linux_motd.template import compile_shell, parse
+from linux_motd.template import compile_shell, parse, validate
 
-SH = shutil.which("sh") or shutil.which("dash") or shutil.which("bash")
+SH = os.environ.get("LINUX_MOTD_TEST_SHELL") or shutil.which("sh") or shutil.which("dash") or shutil.which("bash")
 requires_sh = pytest.mark.skipif(SH is None, reason="no POSIX shell available")
 
 PRELUDE_STUB = textwrap.dedent(
@@ -97,6 +97,38 @@ def test_percent_literal_survives_printf():
 def test_percent_next_to_a_variable():
     out = run_template("{{ disk.root_pct }}% full\n", {"LM_DISK_ROOT_PCT": "42"})
     assert out == "42% full\n"
+
+
+@requires_sh
+def test_line_of_dashes_is_not_an_option():
+    assert run_template("------------\n", {}) == "------------\n"
+    out = run_template("{{# if host.virt }}\n{{# endif }}\n--- {{ host.fqdn }}\n",
+                       {"LM_HOST_FQDN": "a"})
+    assert out == "--- a\n"
+
+
+@requires_sh
+@pytest.mark.parametrize("source, expected", [
+    ("{{# if pkg.updates }}\n{{! todo }}\n{{# endif }}\nend\n", "end\n"),
+    ("{{# if pkg.updates }}\n{{# else }}\nnone\n{{# endif }}\nend\n", "end\n"),
+])
+def test_empty_branch(source, expected):
+    assert run_template(source, {"LM_PKG_UPDATES": "3"}) == expected
+
+
+@requires_sh
+def test_directive_after_an_expression_keeps_the_line_break():
+    out = run_template("{{# if host.virt }}{{ host.virt }} {{# endif }}\nOS\n",
+                       {"LM_HOST_VIRT": "kvm"})
+    assert out == "kvm \nOS\n"
+
+
+@requires_sh
+def test_warn_on_an_ordinary_field_inside_a_loop():
+    source = "{{# each disk.mounts as m }}{{ disk.root_pct | warn }}\n{{# endeach }}"
+    validate(parse(source))
+    out = run_template(source, {"LM_DISK_MOUNTS": "/srv|1|2|3\n", "LM_DISK_ROOT_PCT": "95"})
+    assert "!!" in out
 
 
 @requires_sh
@@ -287,7 +319,7 @@ def test_renderer_exits_silently_without_a_tty():
     prelude = load_asset("render_prelude.sh")
     for placeholder in (
         "VERSION", "BUILD_STAMP", "TEMPLATE_ORIGIN", "CACHE_DIR", "CACHE_VERSION",
-        "STALE_AFTER", "COLOR", "MARKERS", "WIDTH", "EXTRA_MOUNTS",
+        "STALE_AFTER", "COLOR", "MARKERS", "EXTRA_MOUNTS",
         "MAX_RENDER_MS", "THRESHOLDS", "META",
     ):
         prelude = prelude.replace(f"@{placeholder}@", "")

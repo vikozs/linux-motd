@@ -2,7 +2,7 @@
 
 import pytest
 
-from linux_motd.config import _from_mapping
+from linux_motd.config import _from_mapping, cron_schedule
 from linux_motd.errors import ConfigError
 
 
@@ -103,9 +103,62 @@ def test_threshold_must_be_numeric():
         cfg(thresholds={"disk_pct": "high"})
 
 
-def test_narrow_width_rejected():
-    with pytest.raises(ConfigError, match="not usable"):
-        cfg(render={"width": 20})
+@pytest.mark.parametrize("section, key, old, other", [
+    ("render", "width", 80, 100), ("render", "utf8", "auto", "never"),
+    ("issue", "manage_sshd_banner", False, True), ("thresholds", "cache_stale_hours", 2, 5),
+])
+def test_settings_that_never_worked_are_refused(section, key, old, other):
+    cfg(**{section: {key: old}})  # what the old example file contains
+    with pytest.raises(ConfigError, match="has no effect"):
+        cfg(**{section: {key: other}})
+
+
+@pytest.mark.parametrize("path", [
+    "/etc", "/var/cache", "/opt", "/usr/local/sbin", "/tmp/motd", "/var/tmp/motd", "/home/a/b",
+    "/var/cache/a b", "/var/cache/a'b", "/var/cache/x/../..", "/var/cache/x/",
+])
+def test_dangerous_install_paths_rejected(path):
+    for key in ("cache_dir", "conf_dir"):
+        with pytest.raises(ConfigError, match=key):
+            cfg(install={key: path})
+    with pytest.raises(ConfigError, match="backup_dir"):
+        cfg(safety={"backup_dir": path})
+
+
+@pytest.mark.parametrize("block", [
+    {"ssh": {"concurrency": "10"}}, {"ssh": {"concurrency": True}}, {"ssh": {"timeout": 0}},
+    {"safety": {"verify_after_write": "yes"}}, {"issue": {"paths": "/etc/issue"}},
+    {"install": {"profile_name": "../x.sh"}}, {"install": {"profile_name": "motd"}},
+    {"install": {"update_motd_name": "99.motd"}}, {"install": {"refresh_interval": 10}},
+    {"thresholds": [1]}, {"thresholds": {"disk_pct": float("inf")}}, {"fields": ["kernel"]},
+    {"fields": {"extra_mounts": ["/srv'; id; '"]}}, {"fields": {"extra_mounts": ["/a b"]}},
+    {"fields": {"extra_mounts": "/srv"}}, {"issue": {"sentinel_begin": ""}},
+])
+def test_wrong_types_and_values_are_config_errors(block):
+    with pytest.raises(ConfigError):
+        cfg(**block)
+
+
+def test_example_config_is_valid():
+    from pathlib import Path
+
+    from linux_motd.config import load_config
+
+    load_config(str(Path(__file__).parent.parent / "examples" / "config.yaml"))
+
+
+@pytest.mark.parametrize("seconds, fields", [
+    (300, "*/5 * * * *"), (1800, "*/30 * * * *"), (3600, "0 */1 * * *"),
+    (7200, "0 */2 * * *"), (86400, "0 0 * * *"), (2700, None), (5400, None), (18000, None),
+    (90, None),
+])
+def test_cron_schedule_is_even_or_refused(seconds, fields):
+    assert cron_schedule(seconds) == fields
+
+
+def test_uneven_interval_with_cron_rejected():
+    with pytest.raises(ConfigError, match="cron cannot run"):
+        cfg(install={"scheduler": "cron", "refresh_interval": "45m"})
 
 
 def test_colour_default_is_auto():
@@ -115,3 +168,16 @@ def test_colour_default_is_auto():
 def test_markers_default_on():
     # Breaches must survive colour suppression in the pam hook.
     assert cfg().render.markers is True
+
+
+def test_example_inventory_is_valid():
+    from pathlib import Path
+
+    from linux_fleet_common import load_inventory
+
+    from linux_motd.planner import check_host, load_asset
+    from linux_motd.template import parse
+
+    path = Path(__file__).parent.parent / "examples" / "inventory.example.yaml"
+    for host in load_inventory(str(path)):
+        check_host(host, cfg(), parse(load_asset("motd.tmpl")), parse(load_asset("issue.tmpl")))

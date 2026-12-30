@@ -2,8 +2,17 @@
 
 from datetime import datetime, timezone
 
+import pytest
+
 from linux_motd.installer import FileResult, HostResult
-from linux_motd.report import _safe, build_run_json, colour_enabled, write_json
+from linux_motd.report import (
+    Printer,
+    _safe,
+    build_run_json,
+    colour_enabled,
+    write_json,
+    write_xlsx,
+)
 
 
 def result(**kwargs) -> HostResult:
@@ -77,6 +86,38 @@ def test_formula_prefixes_are_neutralised():
     assert _safe("+1+1").startswith("'")
     assert _safe("-1-1").startswith("'")
     assert _safe("@SUM(A1)").startswith("'")
+
+
+def test_control_characters_do_not_stop_the_workbook(tmp_path):
+    pytest.importorskip("openpyxl")
+    payload = build_run_json(
+        "push", [result(status="failed", error="bad \x1b[2J\x00 \udce8")],
+        started_at=datetime.now(timezone.utc), finished_at=datetime.now(timezone.utc),
+        dry_run=False,
+    )
+    path = tmp_path / "run.xlsx"
+    path.touch(mode=0o644)
+    assert write_xlsx(payload, str(path)) is None
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_json_is_private_from_the_first_byte(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr("linux_motd.report.json.dumps",
+                        lambda *_a, **_k: seen.append((tmp_path / "r").stat().st_mode) or "{}")
+    write_json({}, str(tmp_path / "r"))
+    assert [oct(m)[-3:] for m in seen] == ["600"]
+
+
+@pytest.mark.parametrize("colour", [True, False])
+def test_host_output_cannot_move_the_cursor(capsys, colour):
+    printer = Printer(colour=colour)
+    printer.write(printer.bold("web01") + "\x1b[2J\x1b[H\x9b1A\r\u202e caf\u00e9")
+    out = capsys.readouterr().out
+    assert "\x1b[2J" not in out and "\\x1b[2J" in out
+    assert not set(out) & set("\r\x9b\u202e")
+    assert "caf\u00e9" in out
+    assert ("\x1b[1mweb01" in out) == colour
 
 
 def test_ordinary_values_are_untouched():

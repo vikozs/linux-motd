@@ -5,13 +5,13 @@ version: 1
 
 ssh:
   concurrency: 10
-  timeout: 30
+  timeout: 30                  # connect_timeout in the inventory wins, --timeout beats both
   connect_retries: 2
   known_hosts: strict          # strict | accept-new | ignore
   keepalive: 15
 
 sudo:
-  method: sudo                 # sudo | doas | none
+  method: sudo                 # sudo | doas | none; sudo_method in the inventory wins
   staged_dir: /tmp             # staged scripts, mode 0600, removed in a finally
 
 safety:
@@ -27,7 +27,7 @@ safety:
 
 install:
   hook: auto                   # auto | pam | profile | both
-  refresh_interval: 30m
+  refresh_interval: 30m        # cron needs an even one: 5m to 30m, 1h, 2h, 6h, 1d
   refresh_splay: 5m
   stale_after: 2h
   scheduler: auto              # auto | systemd | cron
@@ -35,20 +35,18 @@ install:
 render:
   color: auto                  # auto requires: tty, TERM set and not dumb, NO_COLOR unset
   markers: true                # text markers as well as colour, so breaches survive
-  width: 80
   max_render_ms: 100
 
 # The pre-auth banner is off by default. It stays off until linux-harden v1.2
 # stops writing /etc/issue content, otherwise two tools fight over one file.
 issue:
   enabled: false
-  template: ./issue.tmpl
+  template: ./issue.tmpl       # the built-in one is used when this file is not there
   paths: ["/etc/issue", "/etc/issue.net"]
   adopt_unmanaged: false
   required_phrases: []         # render fails if any is missing from the output
   escape_backslashes: true     # getty expands \m and \r; sshd does not
-  manage_mode: false           # linux-harden owns mode and ownership
-  manage_sshd_banner: false    # linux-harden owns the Banner directive
+  manage_mode: false           # linux-harden owns mode and ownership; true sets 0644 root
 
 # false blanks the field wherever the template uses it.
 fields:
@@ -64,7 +62,7 @@ fields:
   memory: true
   swap: auto
   root_disk: true
-  extra_mounts: []
+  extra_mounts: []             # plain absolute paths, for example [/var, /srv/data]
   logged_in_users: true
   pending_updates: true
   security_updates: true
@@ -80,4 +78,3 @@ thresholds:
   load_per_core: 1.5
   updates_warn: 1
   security_updates_warn: 1
-  cache_stale_hours: 2

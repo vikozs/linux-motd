@@ -5,7 +5,9 @@ and /usr/local/sbin redirected into a temporary directory. Nothing outside it is
 written, and the behaviour under test is that of real cp, stat, chmod and mv.
 """
 
+import grp
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -20,6 +22,7 @@ state="$FAKE_ROOT/timer-enabled"
 unit="$FAKE_ROOT/etc/systemd/system/linux-motd-refresh.timer"
 case "$1" in
     enable) [ -e "$unit" ] || exit 1; touch "$state" ;;
+    restart) [ -e "$state" ] || exit 1 ;;
     disable) [ -e "$unit" ] || exit 1; rm -f "$state" ;;
     is-enabled) [ -e "$state" ] && echo enabled || echo disabled ;;
     is-active) [ -e "$state" ] && echo active || echo inactive ;;
@@ -27,13 +30,28 @@ esac
 """
 
 
+class FakeClient:
+    def close(self):
+        pass
+
+
 class FakeSFTP:
     def __init__(self, host):
         self.host = host
 
-    def open(self, path, _mode):
+    def open(self, path, mode):
         self.host.fail_if("<sftp>")
-        return open(path, "w", encoding="utf-8")
+        assert mode == "wx"
+        # Whoever can enter the directory could hold the file open while it is filled.
+        assert os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700
+        return open(path, "xb")
+
+    def mkdir(self, path, mode):
+        self.host.fail_if("<sftp>")
+        os.mkdir(path, mode)
+
+    def rmdir(self, path):
+        os.rmdir(path)
 
     def chmod(self, path, mode):
         os.chmod(path, mode)
@@ -64,10 +82,18 @@ class FakeHost(Connection):
     # -- transport ---------------------------------------------------------
 
     def connect(self):
-        self._client = True
+        self._client = FakeClient()
 
     def close(self):
-        self._sftp = self._client = None
+        super().close()
+
+    def stat_file(self, path):
+        # The files belong to whoever runs the tests, who stands in for root.
+        info = super().stat_file(path)
+        me = f"{pwd.getpwuid(os.getuid()).pw_name}:{grp.getgrgid(os.getgid()).gr_name}"
+        if info and info["owner"] == me:
+            info["owner"] = "root:root"
+        return info
 
     @property
     def sftp(self):
@@ -92,13 +118,15 @@ class FakeHost(Connection):
             with open(script.group(1), "w", encoding="utf-8") as handle:
                 handle.write(body)
         elif command.startswith("'/usr/local/sbin/linux-motd-refresh'"):
+            self.fail_if("<refresh>")
             self.refresh()
             return Result(0, "", "")
         env = {**os.environ, "FAKE_ROOT": str(self.root),
                "PATH": f"{self.root}/bin:{os.environ['PATH']}"}
         proc = subprocess.run(["sh", "-c", self._map(command)], capture_output=True,
-                              text=True, input=stdin_data, env=env, timeout=60)
-        return Result(proc.returncode, proc.stdout, proc.stderr)
+                              input=stdin_data.encode(), env=env, timeout=60)
+        return Result(proc.returncode, proc.stdout.decode("utf-8", "surrogateescape"),
+                      proc.stderr.decode("utf-8", "replace"))
 
     def refresh(self):
         """What the timer does, reduced to the file it leaves behind."""
@@ -138,17 +166,25 @@ def fleet(tmp_path, monkeypatch):
         pytest.skip("no POSIX shell available")
 
     class Fleet(dict):
-        def run(self, *argv, template="motd: {{ host.short }} {{ sys.users }}\n", config=""):
+        def run(self, *argv, template="motd: {{ host.short }} {{ sys.users }}\n", config="",
+                inventory="", color="never"):
+            """inventory: one line of YAML added to the defaults of every host."""
+            defaults = f"defaults:\n  {inventory}\n" if inventory else ""
             (tmp_path / "inventory.yaml").write_text(
-                "version: 1\nhosts:\n" + "".join(f"  - host: {n}\n" for n in self))
-            (tmp_path / "motd.tmpl").write_text(template)
+                f"version: 1\n{defaults}hosts:\n" + "".join(f"  - host: {n}\n" for n in self))
+            more = []
+            if template is not None:
+                (tmp_path / "motd.tmpl").write_text(template)
+                more += ["-t", str(tmp_path / "motd.tmpl")]
+            if color:
+                more += ["--color", color]
             (tmp_path / "config.yaml").write_text("version: 1\n" + config)
             return cli.main(["-i", str(tmp_path / "inventory.yaml"),
-                             "-t", str(tmp_path / "motd.tmpl"),
-                             "-c", str(tmp_path / "config.yaml"), "--color", "never", *argv])
+                             "-c", str(tmp_path / "config.yaml"), *more, *argv])
 
     def build(*names, motd_d=True, update_motd=False):
         hosts = Fleet()
+        hosts.tmp = tmp_path
         for name in names:
             host = FakeHost(name, tmp_path / name)
             host.path("/etc/os-release").write_text('ID="rocky"\nVERSION_ID="9.4"\n')

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -30,6 +32,31 @@ def colour_enabled(mode: str = "auto", stream=None) -> bool:
     if not term or term == "dumb":
         return False
     return bool(getattr(stream, "isatty", lambda: False)())
+
+
+def _visible(char: str) -> str:
+    code = ord(char)
+    if 0xDC80 <= code <= 0xDCFF:
+        return f"\\x{code - 0xDC00:02x}"  # a byte that was not UTF-8
+    if code < 0x100:
+        return f"\\x{code:02x}"
+    return f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}"
+
+
+def clean(text: Any) -> str:
+    """Text from a host, with everything a terminal would act on made visible.
+
+    A host can put escape sequences into its os-release or an error message, and
+    could otherwise repaint the plan the operator is about to approve.
+    """
+    return "".join(
+        c if c in "\n\t" or unicodedata.category(c)[0] not in "C" else _visible(c)
+        for c in str(text)
+    )
+
+
+# The colours of Printer itself, and nothing else.
+_OWN_COLOUR = re.compile(r"(\033\[(?:0|1|2|31|32|33)m)")
 
 
 class Printer:
@@ -55,14 +82,21 @@ class Printer:
     def dim(self, text: str) -> str:
         return self._wrap(text, "2")
 
+    def _emit(self, text: str, stream) -> None:
+        """The only way out to the terminal, so nothing can forget to clean."""
+        parts = _OWN_COLOUR.split(text) if self.colour else [text]
+        text = "".join(p if i % 2 else clean(p) for i, p in enumerate(parts))
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        print(text.encode(encoding, "backslashreplace").decode(encoding), file=stream)
+
     def write(self, text: str = "") -> None:
-        print(text)
+        self._emit(text, sys.stdout)
 
     def error(self, text: str) -> None:
-        print(self.red(text), file=sys.stderr)
+        self._emit(self.red(text), sys.stderr)
 
     def warn(self, text: str) -> None:
-        print(self.yellow(f"  ! {text}"))
+        self.write(self.yellow(f"  ! {text}"))
 
 
 ACTION_LABELS = {
@@ -74,7 +108,8 @@ ACTION_LABELS = {
 }
 
 
-def render_plan(plan: Plan, printer: Printer, *, show_diff: bool = True) -> None:
+def render_plan(plan: Plan, printer: Printer, *, show_diff: bool = False) -> None:
+    """show_diff: print what changes in existing files. With -v new files as well."""
     facts = plan.facts
     header = (
         f"{printer.bold(plan.host)}  "
@@ -90,7 +125,9 @@ def render_plan(plan: Plan, printer: Printer, *, show_diff: bool = True) -> None
         return
 
     changed = [f for f in plan.files if f.action != ACTION_UNCHANGED]
-    if not changed:
+    if plan.timer_off:
+        printer.write("  refresh timer is not running, it will be started")
+    elif not changed:
         printer.write(printer.dim("  no changes"))
     for planned in changed:
         label = ACTION_LABELS.get(planned.action, planned.action)
@@ -108,8 +145,10 @@ def render_plan(plan: Plan, printer: Printer, *, show_diff: bool = True) -> None
     for warning in plan.warnings:
         printer.warn(warning)
 
-    if show_diff and printer.verbose:
+    if show_diff or printer.verbose:
         for planned in changed:
+            if planned.current_content is None and not printer.verbose:
+                continue
             diff = planned.diff()
             if diff:
                 printer.write()
@@ -132,6 +171,13 @@ def _colour_diff(diff: str, printer: Printer) -> str:
     return "\n".join(out)
 
 
+def _prompt(question: str) -> str:
+    try:
+        return input(question).strip().lower()
+    except EOFError:
+        raise UserAbort("aborted by operator") from None
+
+
 class Approver:
     """Approval gate with y/n/a/q/d semantics, matching linux-harden."""
 
@@ -150,9 +196,9 @@ class Approver:
             )
 
         while True:
-            answer = input(
+            answer = _prompt(
                 f"Apply to {plan.host}? [y]es / [n]o / [a]ll / [q]uit / [d]etail: "
-            ).strip().lower()
+            )
             if answer in ("y", "yes"):
                 return True
             if answer in ("n", "no", ""):
@@ -200,7 +246,7 @@ class Approver:
                 f"{path} needs adoption but stdin is not a terminal. "
                 "Pass --yes --adopt together to allow this unattended."
             )
-        answer = input(f"Adopt {path} on {host}? [y]es / [n]o: ").strip().lower()
+        answer = _prompt(f"Adopt {path} on {host}? [y]es / [n]o: ")
         return answer in ("y", "yes")
 
 
@@ -224,6 +270,7 @@ def build_run_json(
         "skipped": sum(1 for r in results if r.status == "skipped"),
         "failed": sum(1 for r in results if r.status == "failed"),
         "rolled_back": sum(1 for r in results if r.status == "rolled_back"),
+        "drifted": sum(1 for r in results if r.status == "drifted"),
     }
     return {
         "tool": "linux-motd",
@@ -263,11 +310,17 @@ def build_run_json(
     }
 
 
+def _open_private(path: str):
+    """Reports name hosts and their problems: private before the first byte."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)  # the file may have been there with a wider mode
+    return os.fdopen(fd, "wb")
+
+
 def write_json(payload: Dict[str, Any], path: str) -> None:
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    _restrict(path)
+    with _open_private(path) as handle:
+        handle.write((json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("ascii"))
 
 
 def write_xlsx(payload: Dict[str, Any], path: str) -> Optional[str]:
@@ -301,6 +354,7 @@ def write_xlsx(payload: Dict[str, Any], path: str) -> Optional[str]:
         "skipped": PatternFill("solid", fgColor="FFEB9C"),
         "failed": PatternFill("solid", fgColor="FFC7CE"),
         "rolled_back": PatternFill("solid", fgColor="FFC7CE"),
+        "drifted": PatternFill("solid", fgColor="FFEB9C"),
     }
 
     for entry in payload["hosts"]:
@@ -336,24 +390,18 @@ def write_xlsx(payload: Dict[str, Any], path: str) -> Optional[str]:
     meta.column_dimensions["A"].width = 20
     meta.column_dimensions["B"].width = 40
 
-    workbook.save(path)
-    _restrict(path)
+    with _open_private(path) as handle:
+        workbook.save(handle)
     return None
 
 
 def _safe(value: Optional[str]) -> str:
     """Neutralise anything Excel would treat as a formula."""
-    text = "" if value is None else str(value)
+    # Control characters are not allowed in the file format, and a cell has a limit.
+    text = "" if value is None else clean(value)[:32000]
     if text[:1] in ("=", "+", "-", "@"):
         return "'" + text
     return text
-
-
-def _restrict(path: str) -> None:
-    try:
-        os.chmod(path, 0o600)  # reports contain hostnames
-    except OSError:
-        pass
 
 
 def print_summary(results: Sequence[HostResult], printer: Printer) -> None:
@@ -363,12 +411,13 @@ def print_summary(results: Sequence[HostResult], printer: Printer) -> None:
 
     printer.write()
     parts: List[str] = []
-    for status in ("changed", "unchanged", "skipped", "failed", "rolled_back"):
+    for status in ("changed", "unchanged", "skipped", "failed", "rolled_back",
+                   "drifted"):
         if counts.get(status):
             label = f"{counts[status]} {status}"
             if status in ("failed", "rolled_back"):
                 label = printer.red(label)
-            elif status == "skipped":
+            elif status in ("skipped", "drifted"):
                 label = printer.yellow(label)
             parts.append(label)
     printer.write("  ".join(parts) if parts else "nothing to do")
@@ -376,3 +425,5 @@ def print_summary(results: Sequence[HostResult], printer: Printer) -> None:
     for result in results:
         if result.error:
             printer.write(printer.red(f"  {result.host}: {result.error}"))
+        for line in result.drift:
+            printer.write(printer.yellow(f"  {result.host}: {line}"))

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import subprocess
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Replaced literally at release time by scripts/stamp.py. Do not reformat.
 BUILD_STAMP = "@BUILD_STAMP@"

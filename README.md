@@ -45,15 +45,19 @@ units, and whatever policy text you put in the template.
 ## Install
 
 ```sh
-pip install linux-motd
+pip install \
+  https://github.com/vikozs/linux-fleet-common/archive/refs/heads/main.tar.gz \
+  https://github.com/vikozs/linux-motd/archive/refs/heads/main.tar.gz
 ```
 
-Or from source:
+The packages are not on PyPI, so do not install them by name from there. Add
+`"openpyxl"` to the line for xlsx reports. Or from source:
 
 ```sh
 git clone https://github.com/vikozs/linux-motd.git
 cd linux-motd
-python3 -m pip install -e ".[dev]"
+python3 -m pip install \
+  https://github.com/vikozs/linux-fleet-common/archive/refs/heads/main.tar.gz -e ".[dev]"
 ```
 
 ## Use
@@ -84,19 +88,20 @@ linux-motd remove -i inventory.yaml
 | Command | What it does |
 |---|---|
 | `preview` | Render against one host's live facts. No writes. |
-| `plan` | Pre-flight every host, print the change plan and diffs. No writes. |
+| `plan` | Pre-flight every host, print the change plan and the diffs of existing files (`-v`: new files too). No writes. |
 | `push` | Back up, install, verify. Approval-gated. |
 | `status` | Installed version, timer state, cache age per host. |
-| `verify` | Check installed state against what this config would produce. |
+| `verify` | Check installed state against what this config would produce, file modes included. Exit code 1 on a difference. |
 | `rollback` | Restore a backup generation. |
-| `remove` | Uninstall and restore pre-install state. |
+| `remove` | Uninstall and restore pre-install state. Its backups stay, renamed to `removed-...`. |
 | `fields` | List every template field. |
 
 ### Exit codes
 
-`0` all succeeded · `1` a host failed · `2` config/inventory/template error, nothing
+`0` all succeeded · `1` a host failed or `verify` found a difference · `2` config/inventory/template error, nothing
 contacted · `3` nothing to do · `4` aborted by operator · `5` partial apply with rollback,
-needs a human.
+needs a human. Inventory, configuration and templates are checked for every selected host before
+the first connection. `rollback`, `remove` and `status` do not read the templates.
 
 ## How the banner gets drawn
 
@@ -134,6 +139,9 @@ and backup jobs. So the split is enforced from the first commit:
 If the cache is missing or corrupt, the fast path omits those fields silently. It never
 blocks a login.
 
+`extra_mounts` on a local file system are read at login. Network mounts are read by the refresh
+timer, because a file server that is gone would otherwise hold every login.
+
 The full host name comes from `/etc/hostname`, `/etc/hosts` or the cache. Only the refresh
 timer asks DNS.
 
@@ -145,24 +153,33 @@ timer asks DNS.
 - **Rollback deletes.** The manifest records `existed: false` for paths that were not there
   before. Rollback removes them rather than leaving them behind.
 - **Read-back verification.** Every write is re-read and hashed. A write that reports
-  success but did not land is a failure, not a pass. On SELinux hosts the context is checked
+  success but did not land is a failure, not a pass. The mode is checked as well, and the refresh
+  and the renderer have to run once before a push counts as done. On SELinux hosts the context is checked
   too: a file that lands with `user_tmp_t` is ignored by pam while the tool would otherwise
   claim success.
-- **Per-host atomicity.** If any file in the set fails, the whole host rolls back.
+- **Per-host atomicity.** If any file in the set fails, or you press Ctrl-C, the whole host
+  rolls back.
 - **Foreign management detection.** cloud-init, Puppet, Ansible and Salt markers are
   detected and reported rather than silently overwritten.
-- **Approval gate.** Unified diff per host, then `y / n / a / q / d`, for `push`, `rollback`
+- **Approval gate.** The change plan per host, then `y / n / a / q / d` (`d` shows the diffs), for `push`, `rollback`
   and `remove`. `--dry-run` writes nothing; `--yes` skips prompts for automation and still
   takes backups.
 - **The first backup stays.** Pruning keeps the generation taken before linux-motd first
-  touched the host, because `remove` restores it, and the most recent one.
+  touched the host, because `remove` restores it, the most recent one, and any that was the first
+  to touch some file.
+- **Host keys.** `known_hosts: strict` is the default. `accept-new` writes a new key to
+  `~/.ssh/known_hosts` and refuses a host whose key changed.
+- **Nothing extra on the host.** The renderer is readable for every local user, so it contains
+  only the inventory `vars` that the template uses.
+- **Untrusted output.** Control characters from a host are shown as text (`\x1b`), so it cannot
+  repaint the plan you are approving.
 
 ### The scp problem
 
 A `/etc/profile.d` script that writes to stdout unconditionally corrupts `scp`, `sftp` and
 `rsync`, fleet-wide, and the symptom does not obviously point back at a login banner. The
 generated hook guards on interactivity, on stdout being a tty, and on an opt-out variable,
-and the test suite runs a real `scp` against an installed host. Do not remove those guards.
+and CI runs a real `scp`, `sftp` and `rsync` with the hook in place on every supported image. Do not remove those guards.
 
 ## Pre-auth banner
 
@@ -170,10 +187,9 @@ and the test suite runs a real `scp` against an installed host. Do not remove th
 
 They are displayed before authentication, so they get their own template with a restricted
 namespace: only `meta.*` policy fields load, and every host, system and package field is
-rejected at load time rather than rendering blank. Backslashes are escaped by default,
-because `getty` expands `\m` and `\r` in `/etc/issue` while sshd does not expand them in
-`/etc/issue.net`, and the same bytes would otherwise leak kernel and hostname in one place
-and render literally in the other.
+rejected at load time rather than rendering blank. Backslashes are escaped in `/etc/issue`,
+because `getty` expands `\m` and `\r` there and would leak kernel and hostname. sshd does not
+expand them, so `/etc/issue.net` gets the text as it is.
 
 Ownership is split with linux-harden and the split is written down:
 
@@ -189,11 +205,14 @@ two tools never fight over one file.
 
 ## Configuration
 
-Two files, both documented in [`examples/`](examples/):
+Two files, both with an example in [`examples/`](examples/):
 
 - `inventory.yaml` — shared with linux-audit and linux-harden via
   [linux-fleet-common](https://github.com/vikozs/linux-fleet-common)
 - `config.yaml` — operator-side settings. Never contains passwords.
+
+The built-in templates are [`motd.tmpl`](linux_motd/assets/motd.tmpl) and
+[`issue.tmpl`](linux_motd/assets/issue.tmpl). Copy one next to your inventory to change it.
 
 Templates use `{{ field }}`, `{{# if field }}`, `{{# each disk.mounts as m }}`, and the
 filters `default`, `pad`, `warn`, `upper`, `lower`. Run `linux-motd fields` for the full
@@ -203,7 +222,7 @@ field list. An unknown field is a load-time error, not a blank at render time.
 
 Passwords travel via stdin or environment, never argv, because `/proc` is world-readable.
 `sudo -S` and `bash -s` both want stdin, so scripts are staged over SFTP to a mode-0600 temp
-file and executed by path, with only the password on stdin. Staged files are removed in a
+file in a private directory and executed by path, with only the password on stdin. Staged files are removed in a
 `finally` block.
 
 `LINUX_MOTD_SSH_PASSWORD` and `LINUX_MOTD_SUDO_PASSWORD` are read from the environment for
@@ -212,7 +231,7 @@ unattended runs.
 ## Development
 
 ```sh
-pip install -e ".[dev]"
+pip install https://github.com/vikozs/linux-fleet-common/archive/refs/heads/main.tar.gz -e ".[dev]"
 pytest
 ruff check .
 ```

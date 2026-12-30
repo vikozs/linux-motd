@@ -159,7 +159,7 @@ def _strip_directive_lines(tokens: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         before = tokens[index - 1] if index > 0 else None
         after = tokens[index + 1] if index + 1 < len(tokens) else None
         before_ok = before is None or (
-            before["kind"] == "text" and re.search(r"(^|\n)[ \t]*$", before["value"])
+            before["kind"] == "text" and _at_line_start(tokens, index - 1)
         )
         after_ok = after is not None and after["kind"] == "text" and after["value"].startswith("\n")
 
@@ -167,7 +167,17 @@ def _strip_directive_lines(tokens: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             if before is not None:
                 before["value"] = re.sub(r"[ \t]*$", "", before["value"])
             after["value"] = after["value"][1:]
+            tok["own_line"] = True
     return tokens
+
+
+def _at_line_start(tokens: List[Dict[str, Any]], index: int) -> bool:
+    """Whether only blanks stand between the last line break and the end of this text."""
+    line = tokens[index]["value"].rpartition("\n")
+    if line[2].strip(" \t"):
+        return False
+    # Without a line break, the line starts in the token before: "{{ a }} {{# endif }}".
+    return bool(line[1]) or index == 0 or bool(tokens[index - 1].get("own_line"))
 
 
 def _parse_block(
@@ -385,7 +395,7 @@ def validate(
                 if alias and name.startswith(alias + "."):
                     name = in_loop + "." + name[len(alias) + 1 :]
                 check(name, node.line, in_loop)
-                _validate_filters(node, origin, problems, in_loop)
+                _validate_filters(node, origin, problems, in_loop, alias)
             elif isinstance(node, If):
                 name = node.name
                 if alias and name.startswith(alias + "."):
@@ -416,14 +426,18 @@ def validate(
 
 
 def _validate_filters(
-    node: Expr, origin: str, problems: List[str], in_loop: Optional[str]
+    node: Expr,
+    origin: str,
+    problems: List[str],
+    in_loop: Optional[str],
+    alias: Optional[str],
 ) -> None:
     for fname, _arg in node.filters:
         if fname != "warn":
             continue
         name = node.name
-        if in_loop:
-            suffix = name.split(".", 1)[-1]
+        if in_loop and alias and name.startswith(alias + "."):
+            suffix = name[len(alias) + 1 :]
             key = fields.LIST_THRESHOLDS.get(f"{in_loop}.{suffix}")
             if key is None:
                 problems.append(
@@ -479,7 +493,9 @@ def _emit_block(
                 fmt_parts.append("%s")
                 args.append(_shell_expr(node, alias, listname))
         fmt = "".join(fmt_parts)
-        line = f"{pad}printf '{_sq(fmt)}'"
+        # Text that begins with a dash would be read as an option.
+        dashes = "-- " if fmt.startswith("-") else ""
+        line = f"{pad}printf {dashes}'{_sq(fmt)}'"
         if args:
             line += " " + " ".join(args)
         out.append(line)
@@ -496,7 +512,10 @@ def _emit_block(
             var = _shell_var_for(node.name, alias, listname)
             test = "! _lm_true" if node.negate else "_lm_true"
             out.append(f'{pad}if {test} "${{{var}:-}}"; then')
-            _emit_block(node.body, out, indent + 1, alias, listname)
+            if node.body:
+                _emit_block(node.body, out, indent + 1, alias, listname)
+            else:
+                out.append(f"{pad}  :")  # an empty branch is a syntax error
             if node.orelse:
                 out.append(f"{pad}else")
                 _emit_block(node.orelse, out, indent + 1, alias, listname)

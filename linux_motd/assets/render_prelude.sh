@@ -27,6 +27,9 @@ fi
 LC_ALL=C
 LANG=C
 export LC_ALL LANG
+# A user's PATH may lack sbin, where ip lives.
+PATH="${PATH:+$PATH:}/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
 
 # ---------------------------------------------------------------------------
 # Settings, substituted at push time
@@ -38,7 +41,6 @@ LM_CACHE_VERSION='@CACHE_VERSION@'
 LM_STALE_AFTER='@STALE_AFTER@'
 LM_COLOR='@COLOR@'
 LM_MARKERS='@MARKERS@'
-LM_WIDTH='@WIDTH@'
 LM_EXTRA_MOUNTS='@EXTRA_MOUNTS@'
 LM_BUDGET_MS='@MAX_RENDER_MS@'
 
@@ -300,21 +302,46 @@ if [ -n "$_root" ]; then
     LM_DISK_ROOT_PCT=$(printf '%s' "$_root" | awk '{gsub(/%/,"",$3); print $3}')
 fi
 
+# The file system type a path is on, without touching the path itself.
+_lm_fstype() {
+    awk -v p="$1" '{
+        if (p == $2 || $2 == "/" || index(p, $2 "/") == 1)
+            if (length($2) >= best) { best = length($2); type = $3 }
+    } END { print type }' /proc/mounts 2>/dev/null
+}
+
 # Extra mounts, as pipe-delimited records: path|used|total|pct
+# Only local file systems are asked here. A network mount whose server is gone would
+# hold the login forever, so its numbers come from the refresh timer.
 LM_DISK_MOUNTS=""
-if [ -n "$LM_EXTRA_MOUNTS" ]; then
-    for _m in $LM_EXTRA_MOUNTS; do
-        _lm_over_budget && break
-        [ -d "$_m" ] || continue
-        _row=$(_lm_df "$_m")
-        [ -n "$_row" ] || continue
-        _u=$(_lm_human_kb "$(printf '%s' "$_row" | awk '{print $1}')")
-        _t=$(_lm_human_kb "$(printf '%s' "$_row" | awk '{print $2}')")
-        _p=$(printf '%s' "$_row" | awk '{gsub(/%/,"",$3); print $3}')
-        LM_DISK_MOUNTS="${LM_DISK_MOUNTS}${_m}|${_u}|${_t}|${_p}
+_lm_add_mount() {
+    LM_DISK_MOUNTS="${LM_DISK_MOUNTS}$1|$(_lm_human_kb "$2")|$(_lm_human_kb "$3")|$4
 "
-    done
-fi
+}
+for _m in $LM_EXTRA_MOUNTS; do
+    _lm_over_budget && break
+    case "$(_lm_fstype "$_m")" in
+        ext2|ext3|ext4|xfs|btrfs|zfs|f2fs|jfs|bcachefs|vfat|exfat|ntfs3|tmpfs|overlay)
+            [ -d "$_m" ] || continue
+            _row=$(_lm_df "$_m")
+            [ -n "$_row" ] || continue
+            _lm_add_mount "$_m" "$(printf '%s' "$_row" | awk '{print $1}')" \
+                "$(printf '%s' "$_row" | awk '{print $2}')" \
+                "$(printf '%s' "$_row" | awk '{gsub(/%/,"",$3); print $3}')"
+            ;;
+        *)
+            _row=$(awk -v p="$_m|" 'index($0, "LM_DISK_MOUNT=" p) == 1 {
+                print substr($0, 15 + length(p)); exit }' "$LM_CACHE_FILE" 2>/dev/null)
+            case "$_row" in
+                *[!0-9\|]*|'') continue ;;
+                *\|*\|*) ;;
+                *) continue ;;
+            esac
+            _t=${_row#*\|}
+            _lm_add_mount "$_m" "${_row%%\|*}" "${_t%%\|*}" "${_t#*\|}"
+            ;;
+    esac
+done
 
 LM_SYS_USERS=$(who 2>/dev/null | wc -l | tr -d ' ')
 [ -n "${LM_SYS_USERS:-}" ] || LM_SYS_USERS=0

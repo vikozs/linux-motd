@@ -31,7 +31,8 @@ Thumbs.db
 # adding it here does nothing: run `git rm --cached <file>` as well, and treat
 # the contents as disclosed.
 # ---------------------------------------------------------------------------
-inventory.yaml
+inventory*.yaml
+!examples/inventory.example.yaml
 inventory*.yml
 inventory-*.yaml
 hosts.txt

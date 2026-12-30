@@ -7,8 +7,10 @@ Carried over from linux-audit. The important parts are not the happy path:
     over SFTP and executed by path, with only the password on stdin.
   - Passwords travel via stdin. Never argv, because /proc is world-readable and
     `ps` will show it to every user on the box.
-  - Staged files are removed in a finally block, so a crash does not leave a
-    script behind in /tmp.
+  - Staged files live in a private directory, mode 0700 from the moment it exists.
+    Root runs what is in them, so nobody else may ever hold one open.
+  - They are removed in a finally block, so a crash does not leave a script
+    behind in /tmp.
   - requiretty and !visiblepw in sudoers are detected and reported, rather than
     hanging until the timeout.
 """
@@ -18,8 +20,8 @@ from __future__ import annotations
 import os
 import posixpath
 import secrets
-import stat
 import threading
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -36,6 +38,33 @@ except ImportError as exc:  # pragma: no cover - packaging guard
 # What paramiko raises when a session dies under it. EOFError is not an OSError,
 # and neither is SSHException, so each has to be named.
 TRANSPORT_ERRORS = (paramiko.SSHException, EOFError, OSError)
+
+
+_known_hosts_lock = threading.Lock()
+
+
+class _RememberNewKey(paramiko.MissingHostKeyPolicy):
+    """accept-new: trust a key once and write it down, so a changed one is refused.
+
+    Appends a line. Letting paramiko save the file would drop comments and entries
+    it does not understand.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def missing_host_key(self, client, hostname, key):
+        entry = paramiko.hostkeys.HostKeyEntry([hostname], key).to_line()
+        with _known_hosts_lock:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a+b") as handle:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell():
+                    handle.seek(-1, os.SEEK_END)
+                    if handle.read(1) != b"\n":
+                        handle.write(b"\n")
+                handle.write(entry.encode("ascii"))
 
 
 @dataclass
@@ -74,6 +103,7 @@ class Connection:
         keepalive: int = 15,
         known_hosts: str = "strict",
         staged_dir: str = "/tmp",
+        connect_retries: int = 0,
     ):
         self.host = host
         self.user = user
@@ -87,6 +117,8 @@ class Connection:
         self.keepalive = keepalive
         self.known_hosts = known_hosts
         self.staged_dir = staged_dir
+        self.connect_retries = connect_retries
+        self._private_dir: Optional[str] = None
 
         self._client: Optional[paramiko.SSHClient] = None
         self._sftp = None
@@ -96,45 +128,71 @@ class Connection:
     # -- lifecycle ---------------------------------------------------------
 
     def connect(self) -> None:
-        client = paramiko.SSHClient()
-        if self.known_hosts == "ignore":
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        else:
+        for attempt in range(self.connect_retries + 1):
+            client = self._new_client()
             try:
-                client.load_system_host_keys()
-            except OSError:
-                pass
-            if self.known_hosts == "accept-new":
-                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            else:
-                client.set_missing_host_key_policy(paramiko.RejectPolicy())
-
-        try:
-            client.connect(
-                hostname=self.host,
-                port=self.port,
-                username=self.user,
-                password=self._password,
-                key_filename=self._key_filename,
-                timeout=self.timeout,
-                banner_timeout=self.timeout,
-                auth_timeout=self.timeout,
-                allow_agent=self._password is None,
-                look_for_keys=self._password is None,
-            )
-        except paramiko.AuthenticationException as exc:
-            raise HostError(self.host, f"authentication failed: {exc}") from exc
-        except paramiko.SSHException as exc:
-            raise HostError(self.host, f"ssh error: {exc}") from exc
-        except (EOFError, OSError) as exc:
-            raise HostError(self.host, f"unreachable: {_reason(exc)}") from exc
+                self._open(client)
+                break
+            except paramiko.AuthenticationException as exc:
+                client.close()
+                raise HostError(self.host, f"authentication failed: {exc}") from exc
+            except paramiko.BadHostKeyException as exc:
+                client.close()
+                raise HostError(
+                    self.host,
+                    "the host key has CHANGED since it was recorded in known_hosts. "
+                    "Refusing to send credentials.",
+                ) from exc
+            except TRANSPORT_ERRORS as exc:
+                client.close()
+                # An unknown key stays unknown; anything else may be a hiccup.
+                if attempt == self.connect_retries or "known_hosts" in str(exc):
+                    what = "ssh error" if isinstance(exc, paramiko.SSHException) else "unreachable"
+                    raise HostError(self.host, f"{what}: {_reason(exc)}") from exc
+                time.sleep(2**attempt)
 
         transport = client.get_transport()
         if transport is not None and self.keepalive:
             transport.set_keepalive(self.keepalive)
         self._client = client
 
+    def _new_client(self) -> paramiko.SSHClient:
+        client = paramiko.SSHClient()
+        if self.known_hosts == "ignore":
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            return client
+        try:
+            client.load_system_host_keys()
+        except OSError:
+            pass
+        client.set_missing_host_key_policy(
+            _RememberNewKey(os.path.expanduser("~/.ssh/known_hosts"))
+            if self.known_hosts == "accept-new"
+            else paramiko.RejectPolicy()
+        )
+        return client
+
+    def _open(self, client: paramiko.SSHClient) -> None:
+        client.connect(
+            hostname=self.host,
+            port=self.port,
+            username=self.user,
+            password=self._password,
+            key_filename=self._key_filename,
+            timeout=self.timeout,
+            banner_timeout=self.timeout,
+            auth_timeout=self.timeout,
+            allow_agent=self._password is None,
+            look_for_keys=self._password is None,
+        )
+
     def close(self) -> None:
+        if self._private_dir and self._client is not None:
+            try:
+                self.sftp.rmdir(self._private_dir)
+            except (HostError, *TRANSPORT_ERRORS):
+                pass
+        self._private_dir = None
         if self._sftp is not None:
             try:
                 self._sftp.close()
@@ -181,7 +239,8 @@ class Connection:
                 stdin.write(stdin_data)
                 stdin.flush()
             stdin.channel.shutdown_write()
-            out = stdout.read().decode("utf-8", "replace")
+            # surrogateescape: a file in another encoding survives a round trip.
+            out = stdout.read().decode("utf-8", "surrogateescape")
             err = stderr.read().decode("utf-8", "replace")
             rc = stdout.channel.recv_exit_status()
         except paramiko.SSHException as exc:
@@ -233,10 +292,10 @@ class Connection:
 
         quoted = _shell_quote(command)
         if self.sudo_method == "doas":
-            wrapped = f"doas -n -u {self.become_user} sh -c {quoted}"
+            wrapped = f"doas -n -u {_shell_quote(self.become_user)} sh -c {quoted}"
             return self.run(wrapped, timeout=timeout)
 
-        wrapped = f"sudo -S -p '' -u {self.become_user} sh -c {quoted}"
+        wrapped = f"sudo -S -p '' -u {_shell_quote(self.become_user)} sh -c {quoted}"
         stdin_data = (self._sudo_password + "\n") if self._sudo_password else ""
         return self.run(wrapped, stdin_data=stdin_data, timeout=timeout)
 
@@ -250,16 +309,27 @@ class Connection:
         wants it for the script, and the collision produces failures that look
         like an authentication problem.
         """
-        remote = posixpath.join(
-            self.staged_dir, f".linux-motd-{secrets.token_hex(8)}.sh"
-        )
+        remote = self._staged_name(".sh")
         try:
-            self._upload(remote, script, mode=0o600)
-            result = self.sudo(f"sh {remote}", timeout=timeout)
-            return result
+            self._upload(remote, script)
+            return self.sudo(f"sh {remote}", timeout=timeout)
         finally:
             if not keep:
                 self._discard(remote)
+
+    def _staged_name(self, suffix: str = "") -> str:
+        """A fresh path in this session's private directory, which it creates."""
+        if self._private_dir is None:
+            path = posixpath.join(self.staged_dir, f".linux-motd-{secrets.token_hex(8)}")
+            try:
+                # Private from the start, and an error if the name is taken.
+                self.sftp.mkdir(path, 0o700)
+            except TRANSPORT_ERRORS as exc:
+                raise HostError(
+                    self.host, f"cannot create {path}: {_reason(exc)}"
+                ) from exc
+            self._private_dir = path
+        return posixpath.join(self._private_dir, secrets.token_hex(8) + suffix)
 
     def _discard(self, remote: str) -> None:
         """Remove a staged file. Never raises: it must not mask the real error."""
@@ -272,11 +342,11 @@ class Connection:
             except HostError:
                 pass
 
-    def _upload(self, remote_path: str, content: str, mode: int = 0o600) -> None:
+    def _upload(self, remote_path: str, content: str) -> None:
         try:
-            with self.sftp.open(remote_path, "w") as handle:
-                handle.write(content)
-            self.sftp.chmod(remote_path, mode)
+            with self.sftp.open(remote_path, "wx") as handle:
+                self.sftp.chmod(remote_path, 0o600)
+                handle.write(encode(content))
         except TRANSPORT_ERRORS as exc:
             raise HostError(
                 self.host, f"cannot stage file at {remote_path}: {_reason(exc)}"
@@ -331,8 +401,7 @@ class Connection:
         a file moved from /tmp inherits user_tmp_t and pam will ignore it while
         the tool cheerfully reports success.
         """
-        staged = posixpath.join(self.staged_dir, f".linux-motd-w-{secrets.token_hex(8)}")
-        self._upload(staged, content, mode=0o600)
+        staged = self._staged_name()
         script = (
             _WRITE_SCRIPT.replace("@STAGED@", _shell_quote(staged))
             .replace("@TARGET@", _shell_quote(path))
@@ -340,9 +409,12 @@ class Connection:
             .replace("@OWNER@", _shell_quote(owner))
             .replace("@SELINUX@", "1" if selinux else "0")
         )
-        result = self.sudo_script(script)
+        try:
+            self._upload(staged, content)
+            result = self.sudo_script(script)
+        finally:
+            self._discard(staged)
         if not result.ok:
-            self.sudo(f"rm -f {staged}")
             raise HostError(
                 self.host,
                 f"write to {path} failed: {(result.stderr or result.stdout).strip()}",
@@ -351,6 +423,11 @@ class Connection:
 
 # Exit code of our own "path is absent" answer; sudo, sh and cat do not use it.
 _ABSENT = 66
+
+
+def encode(text: str) -> bytes:
+    """The bytes that belong to text read from a host, whatever its encoding."""
+    return text.encode("utf-8", "surrogateescape")
 
 
 def _reason(exc: BaseException) -> str:
@@ -395,13 +472,14 @@ target=@TARGET@
 dir=$(dirname "$target")
 [ -d "$dir" ] || mkdir -p "$dir" || exit 1
 
-# Move within the same filesystem so the rename is atomic. If the staged file
-# is on another filesystem, copy into the target directory first.
+# Copy next to the target first, so the rename is atomic. Except in motd.d: pam
+# shows every file in there, a half-written one too.
+case "$dir" in */motd.d) dir=${dir%/*} ;; esac
 tmp="$dir/.linux-motd.tmp.$$"
-cp "$staged" "$tmp" || exit 1
-rm -f "$staged"
-chmod @MODE@ "$tmp" || exit 1
+trap 'rm -f "$tmp"' EXIT
+( umask 077; cp "$staged" "$tmp" ) || exit 1
 chown @OWNER@ "$tmp" 2>/dev/null || true
+chmod @MODE@ "$tmp" || exit 1
 mv -f "$tmp" "$target" || exit 1
 
 if [ "@SELINUX@" = "1" ]; then
@@ -413,12 +491,23 @@ exit 0
 """
 
 
-def connection_from_host(host, *, password=None, sudo_password=None, cfg=None) -> Connection:
-    """Build a Connection from a ResolvedHost plus runtime credentials."""
+def connection_from_host(
+    host, *, password=None, sudo_password=None, cfg=None, timeout=None, force_password=False
+) -> Connection:
+    """Build a Connection from a ResolvedHost plus runtime credentials.
+
+    timeout and force_password come from the command line and win over the inventory.
+    """
     staged_dir = cfg.sudo.staged_dir if cfg else "/tmp"
     known_hosts = cfg.ssh.known_hosts if cfg else "strict"
     keepalive = cfg.ssh.keepalive if cfg else 15
-    method = host.sudo_method if host.sudo else "none"
+    method, wait = host.sudo_method, host.connect_timeout
+    if cfg:
+        # The configuration fills in what the inventory leaves open.
+        if host.source_of("sudo_method") is None:
+            method = cfg.sudo.method
+        if host.source_of("connect_timeout") is None:
+            wait = cfg.ssh.timeout
 
     identity = host.identity_file
     if identity:
@@ -435,21 +524,14 @@ def connection_from_host(host, *, password=None, sudo_password=None, cfg=None) -
         host.name,
         user=host.user,
         port=host.port,
-        password=password if host.auth == "password" else None,
+        password=password if force_password or host.auth == "password" else None,
         key_filename=identity,
         sudo_password=effective_sudo,
-        sudo_method=method,
-        become_user=host.become_user,
-        timeout=host.connect_timeout,
+        sudo_method=method if host.sudo else "none",
+        become_user=host.become_user or "root",
+        timeout=timeout or wait,
         keepalive=keepalive,
         known_hosts=known_hosts,
         staged_dir=staged_dir,
+        connect_retries=cfg.ssh.connect_retries if cfg else 0,
     )
-
-
-def secure_local_mode(path: str) -> None:  # pragma: no cover - filesystem dependent
-    """Tighten permissions on a locally written artifact that may hold hostnames."""
-    try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
