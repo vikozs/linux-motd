@@ -98,13 +98,16 @@ jobs:
             dnf install -y $py $py-pip openssh-clients procps-ng >/dev/null
           else
             apt-get update >/dev/null
-            apt-get install -y python3 python3-pip openssh-client procps >/dev/null
+            apt-get install -y python3 python3-venv openssh-client procps >/dev/null
           fi
 
       - name: Install package
         run: |
-          python3 -m pip install --break-system-packages "$FLEET_COMMON" -e ".[dev]" \
-            || python3 -m pip install "$FLEET_COMMON" -e ".[dev]"
+          # A venv, because the pip of the older images cannot read pyproject.toml.
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --upgrade pip
+          /tmp/venv/bin/pip install "$FLEET_COMMON" -e ".[dev]"
+          echo /tmp/venv/bin >> "$GITHUB_PATH"
 
       - name: Compile the template and run the renderer
         run: |
